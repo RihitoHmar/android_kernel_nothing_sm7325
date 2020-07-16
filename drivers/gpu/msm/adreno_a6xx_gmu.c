@@ -2187,7 +2187,6 @@ static int a6xx_gmu_first_boot(struct adreno_device *adreno_dev)
 	/* Clear any GPU faults that might have been left over */
 	adreno_clear_gpu_fault(adreno_dev);
 
-
 	ret = a6xx_gmu_device_start(adreno_dev);
 	if (ret)
 		goto err;
