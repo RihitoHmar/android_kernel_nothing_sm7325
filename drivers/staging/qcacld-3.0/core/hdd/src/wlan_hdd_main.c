@@ -17943,6 +17943,15 @@ EXPORT_SYMBOL(hdd_driver_unload);
 #ifdef FEATURE_WLAN_RESIDENT_DRIVER
 static int hdd_module_init(void)
 {
+#ifndef MODULE
+	int ret;
+
+	ret = wlan_hdd_state_ctrl_param_create();
+	if (ret) {
+		pr_err("wlan_hdd_state_create:%x\n", ret);
+		return ret;
+	}
+#endif
 	return 0;
 }
 #else
@@ -17951,10 +17960,12 @@ static int hdd_module_init(void)
 	int ret;
 
 	ret = wlan_hdd_state_ctrl_param_create();
-	if (ret)
+	if (ret) {
 		pr_err("wlan_hdd_state_create:%x\n", ret);
+		return ret;
+	}
 
-	return ret;
+	return 0;
 }
 #endif
 
@@ -19501,4 +19512,3 @@ static const struct kernel_param_ops timer_multiplier_ops = {
 };
 
 module_param_cb(timer_multiplier, &timer_multiplier_ops, NULL, 0644);
-
