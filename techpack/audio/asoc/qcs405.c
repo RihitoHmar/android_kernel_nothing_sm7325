@@ -7376,7 +7376,11 @@ static void msm_meta_mi2s_snd_shutdown(struct snd_pcm_substream *substream)
 
 	pr_debug("%s(): substream = %s  stream = %d\n", __func__,
 		 substream->name, substream->stream);
+#ifdef CONFIG_NOTHING
 	if (index < PRIM_MI2S || index >= META_MI2S_MAX) {
+#else
+	if (index < PRIM_MI2S || index >= MI2S_MAX) {
+#endif
 		pr_err("%s:invalid MI2S DAI(%d)\n", __func__, index);
 		return;
 	}

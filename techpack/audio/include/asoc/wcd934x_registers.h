@@ -1837,6 +1837,8 @@ enum {
 #define WCD934X_SLIM_PGD_PORT_INT_CLR_TX_1                   (0x3B)
 #define WCD934X_SLIM_PGD_PORT_INT_RX_SOURCE0                 (0x60)
 #define WCD934X_SLIM_PGD_PORT_INT_TX_SOURCE0                 (0x70)
+#ifdef CONFIG_NOTHING
 #define WCD934X_SLIM_PGD_PORT_TX_OR_UR_CFG_0                 (0x1F0)
+#endif /* CONFIG_NOTHING */
 
 #endif

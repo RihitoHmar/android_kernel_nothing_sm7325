@@ -153,8 +153,10 @@ static const struct snd_kcontrol_new name##_mux = \
 
 #define WCD934X_DIG_CORE_COLLAPSE_TIMER_MS  (5 * 1000)
 
+#ifdef CONFIG_NOTHING
 #define ENABLE_FIFO_OVERRUN_AUTO_RECOVERY_BIT	0x1
 
+#endif /* CONFIG_NOTHING */
 enum {
 	POWER_COLLAPSE,
 	POWER_RESUME,
@@ -1563,14 +1565,16 @@ static void tavil_codec_enable_slim_port_intr(
 				val = wcd9xxx_interface_reg_read(
 					tavil_p->wcd9xxx, reg);
 			}
+#ifdef CONFIG_NOTHING
 			/* Enable auto recovery from slim port overflow on port_num */
 			reg = WCD934X_SLIM_PGD_PORT_TX_OR_UR_CFG_0 + port_num;
 			val = wcd9xxx_interface_reg_read(tavil_p->wcd9xxx, reg);
-			if(!(val & (1 << ENABLE_FIFO_OVERRUN_AUTO_RECOVERY_BIT))) {
+			if (!(val & (1 << ENABLE_FIFO_OVERRUN_AUTO_RECOVERY_BIT))) {
 				val = val | (1 << ENABLE_FIFO_OVERRUN_AUTO_RECOVERY_BIT);
 				wcd9xxx_interface_reg_write(tavil_p->wcd9xxx, reg, val);
 				val = wcd9xxx_interface_reg_read(tavil_p->wcd9xxx, reg);
 			}
+#endif /* CONFIG_NOTHING */
 		}
 	}
 }
@@ -10028,15 +10032,22 @@ static irqreturn_t tavil_slimbus_irq(int irq, void *data)
 			WARN(!cleared,
 			     "Couldn't find slimbus %s port %d for closing\n",
 			     (tx ? "TX" : "RX"), port_id);
+#ifdef CONFIG_NOTHING
 
-			/* Enable auto recovery from slim port overflow on port_num */
-			reg = WCD934X_SLIM_PGD_PORT_TX_OR_UR_CFG_0 + port_id;
-			val = wcd9xxx_interface_reg_read(tavil->wcd9xxx, reg);
-			if((val & (1 << ENABLE_FIFO_OVERRUN_AUTO_RECOVERY_BIT))) {
-				val = val ^ (1 << ENABLE_FIFO_OVERRUN_AUTO_RECOVERY_BIT);
-				wcd9xxx_interface_reg_write(tavil->wcd9xxx, reg, val);
+			/*
+			 * Disable overrun auto recovery again on port close.
+			 * The OR/UR config register is TX only, so don't touch it
+			 * when an RX port closes.
+			 */
+			if (tx) {
+				reg = WCD934X_SLIM_PGD_PORT_TX_OR_UR_CFG_0 + port_id;
 				val = wcd9xxx_interface_reg_read(tavil->wcd9xxx, reg);
+				if (val & (1 << ENABLE_FIFO_OVERRUN_AUTO_RECOVERY_BIT)) {
+					val &= ~(1 << ENABLE_FIFO_OVERRUN_AUTO_RECOVERY_BIT);
+					wcd9xxx_interface_reg_write(tavil->wcd9xxx, reg, val);
+				}
 			}
+#endif /* CONFIG_NOTHING */
 		}
 		wcd9xxx_interface_reg_write(tavil->wcd9xxx,
 					    WCD934X_SLIM_PGD_PORT_INT_CLR_RX_0 +

@@ -2969,13 +2969,14 @@ static int msm_compr_trigger(struct snd_compr_stream *cstream, int cmd)
 				prtd->last_buffer = 1;
 				msm_compr_send_buffer(prtd);
 			}
-		} else {
-
-				pr_err("%s: fail to send partial buffer to dsp\n",__func__);
-
-				rc = -EPERM;
-
 		}
+#ifdef CONFIG_NOTHING
+		else {
+			pr_err("%s: fail to send partial buffer to dsp\n",
+				__func__);
+			rc = -EPERM;
+		}
+#endif
 
 		atomic_set(&prtd->drain, 1);
 		spin_unlock_irqrestore(&prtd->lock, flags);

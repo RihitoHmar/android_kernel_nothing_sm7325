@@ -52,6 +52,7 @@ EXPORT_SYMBOL(aw_set_port_id);
 #define SP_V4_NUM_MAX_SPKRS SP_V2_NUM_MAX_SPKRS
 #define MAX_LSM_SESSIONS 8
 
+#ifdef CONFIG_NOTHING
 #define AFE_MODULE_ID_TFADSP_RX             (0x1000B911)
 #define AFE_MODULE_ID_TFADSP_TX             (0x1000B912)
 #define AFE_PARAM_ID_TFADSP_TX_SET_ENABLE         (0x1000B920)
@@ -60,6 +61,7 @@ EXPORT_SYMBOL(aw_set_port_id);
 #define AFE_PARAM_ID_TFADSP_RX_SET_BYPASS         (0x1000B923)
 #define AFE_PORT_ID_TFADSP_RX              (0x1000)
 #define AFE_PORT_ID_TFADSP_TX              (0x1001)
+#endif /* CONFIG_NOTHING */
 
 
 /* Paired Rx Structure Info */
@@ -12404,6 +12406,7 @@ static void afe_release_uevent_data(struct kobject *kobj)
 	kfree(data);
 }
 
+#ifdef CONFIG_SND_SOC_TFA98XX
 int send_tfa_cal_apr(void *buf, int cmd_size, bool bRead)
 {
 	int32_t result, port_id = AFE_PORT_ID_TFADSP_RX;
@@ -12605,6 +12608,7 @@ int send_tfa_cal_set_tx_enable(void *buf, int cmd_size)
 	return 0;
 }
 EXPORT_SYMBOL(send_tfa_cal_set_tx_enable);
+#endif /*CONFIG_SND_SOC_TFA98XX*/
 
 int __init afe_init(void)
 {
