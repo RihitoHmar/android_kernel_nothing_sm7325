@@ -251,10 +251,8 @@ struct fts_ts_data {
     struct pinctrl_state *pins_suspend;
     struct pinctrl_state *pins_release;
 #endif
-#if defined(CONFIG_FB) || defined(CONFIG_DRM)
-    struct notifier_block fb_notif;
-#elif defined(CONFIG_HAS_EARLYSUSPEND)
-    struct early_suspend early_suspend;
+#if defined(CONFIG_DRM)
+    void *notifier_cookie;
 #endif
     int single_tap_pressed;
 };
