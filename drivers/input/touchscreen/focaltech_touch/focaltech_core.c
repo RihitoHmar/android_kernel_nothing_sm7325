@@ -1460,6 +1460,42 @@ static int fts_get_dt_coords(struct device *dev, char *name,
     return 0;
 }
 
+/**
+ * fts_parse_id_gpio - check if the touch driver should be
+ *                     used based of touch screen ID GPIO
+ * @dev: pointer to device
+ * return: 0 - driver should be used, <0 driver should not be used
+ */
+static int fts_parse_id_gpio(struct device *dev)
+{
+    u8 mval;
+    int gpio, gval, ret;
+    struct device_node *node = dev->of_node;
+
+    gpio = of_get_named_gpio(node, "focaltech,ts-id-gpio", 0);
+    if (gpio == -EPROBE_DEFER)
+        return gpio;
+    if (gpio < 0)
+        return 0;
+
+    ret = of_property_read_u8(node, "focaltech,ts-id-gpio-val", &mval);
+    if (ret < 0)
+        return 0;
+
+    ret = devm_gpio_request_one(dev, gpio, GPIOF_IN, "LCD_ID_DET2");
+    if (ret < 0)
+        return ret;
+
+    gval = gpio_get_value(gpio);
+    if (mval != gval) {
+        FTS_ERROR("gpio id mismatch abort!");
+        return -ENODEV;
+    }
+
+    FTS_INFO("focaltech panel detected!");
+    return 0;
+}
+
 static int fts_parse_dt(struct device *dev, struct fts_ts_platform_data *pdata)
 {
     int ret = 0;
@@ -1753,6 +1789,12 @@ static int fts_ts_probe_entry(struct fts_ts_data *ts_data)
     }
 
     if (ts_data->dev->of_node) {
+        ret = fts_parse_id_gpio(ts_data->dev);
+        if (ret < 0) {
+            kfree_safe(ts_data->pdata);
+            return ret;
+        }
+
         ret = fts_parse_dt(ts_data->dev, ts_data->pdata);
         if (ret)
             FTS_ERROR("device-tree parse fail");
