@@ -37,14 +37,22 @@
 #include <linux/of_device.h>
 #include <linux/of_gpio.h>
 #include <linux/of_irq.h>
-#ifdef CONFIG_DRM_PANEL
+#include <linux/notifier.h>
+#include <linux/power_supply.h>
+#if defined(CONFIG_FB)
+#include <linux/notifier.h>
+#include <linux/fb.h>
+#elif defined(CONFIG_DRM)
+#if defined(CONFIG_DRM_PANEL)
 #include <drm/drm_panel.h>
+#else
+#include <linux/msm_drm_notify.h>
+#endif
+#elif defined(CONFIG_HAS_EARLYSUSPEND)
+#include <linux/earlysuspend.h>
+#define FTS_SUSPEND_LEVEL 1     /* Early-suspend level */
 #endif
 #include "focaltech_core.h"
-#ifdef FTS_NOTHING_TOUCHFEATURE
-#include "../../../techpack/touch/nothing/nothing_touch.h"
-#endif
-#include <linux/power_supply.h>
 
 /*****************************************************************************
 * Private constant and macro definitions using #define
@@ -59,11 +67,21 @@
 #define FTS_SPI_VTG_MIN_UV                  1800000
 #define FTS_SPI_VTG_MAX_UV                  1800000
 #endif
+#if defined(CONFIG_DRM)
+#if defined(CONFIG_DRM_PANEL)
+#define DRM_CHK_MAX_COUNTS          30
+#endif
+#endif
 
 /*****************************************************************************
 * Global variable or extern global variabls/functions
 *****************************************************************************/
 struct fts_ts_data *fts_data;
+#if defined(CONFIG_DRM)
+#if defined(CONFIG_DRM_PANEL)
+static int drm_check_count = 0;
+#endif
+#endif
 
 
 /*****************************************************************************
@@ -73,19 +91,444 @@ static int fts_ts_suspend(struct device *dev);
 static int fts_ts_resume(struct device *dev);
 
 #ifdef FTS_NOTHING_TOUCHFEATURE
-static int fts_read_palm_data(void);
-static int fts_read_and_report_foddata(struct fts_ts_data *data);
-static int fts_palm_sensor_cmd(int value);
-static void fts_palm_mode_recovery(struct fts_ts_data *ts_data);
-static void fts_game_mode_recovery(struct fts_ts_data *ts_data);
-static void fts_init_nothing_touchfeature(struct fts_ts_data *ts_data);
+static struct nothing_touch_interface nothing_intf;
 
-#define ORIENTATION_0_OR_180    0   /* anticlockwise 0 or 180 degrees */
-#define NORMAL_ORIENTATION_90   1   /* anticlockwise 90 degrees in normal */
-#define NORMAL_ORIENTATION_270  2   /* anticlockwise 270 degrees in normal */
-#define GAME_ORIENTATION_90     3   /* anticlockwise 90 degrees in game */
-#define GAME_ORIENTATION_270    4   /* anticlockwise 270 degrees in game */
-#endif
+/* orientation values written to the IC */
+#define ORIENTATION_0_OR_180        0
+#define NORMAL_ORIENTATION_90       1
+#define NORMAL_ORIENTATION_270      2
+#define GAME_ORIENTATION_90       3
+#define GAME_ORIENTATION_270      4
+
+static int fts_get_charging_status(void)
+{
+    struct power_supply *usb_psy;
+    union power_supply_propval val;
+    int rc = 0;
+
+    usb_psy = power_supply_get_by_name("usb");
+    if (usb_psy) {
+        rc = power_supply_get_property(usb_psy, POWER_SUPPLY_PROP_ONLINE, &val);
+        if (!rc)
+            return val.intval;
+    }
+
+    FTS_ERROR("Couldn't get usb online status, rc=%d", rc);
+    return 0;
+}
+
+static void fts_power_supply_work(struct work_struct *work)
+{
+    struct fts_ts_data *ts_data = container_of(work, struct fts_ts_data,
+                                  power_supply_work);
+    int charger_status = 0;
+
+    if (ts_data->suspended || ts_data->fw_loading) {
+        FTS_DEBUG("tp suspended/fw upgrading, skip charger mode");
+        return;
+    }
+
+    charger_status = !!fts_get_charging_status();
+    if (charger_status != ts_data->charger_status || ts_data->charger_status < 0) {
+        ts_data->charger_status = charger_status;
+        fts_write_reg(FTS_REG_CHARGER_MODE_EN, charger_status ? true : false);
+        FTS_INFO("charger mode:%d", ts_data->charger_status);
+    }
+}
+
+static int fts_power_supply_callback(struct notifier_block *nb,
+                                     unsigned long event, void *ptr)
+{
+    struct fts_ts_data *ts_data = container_of(nb, struct fts_ts_data,
+                                  power_supply_notifier);
+
+    if (ts_data && ts_data->ts_workqueue)
+        queue_work(ts_data->ts_workqueue, &ts_data->power_supply_work);
+
+    return 0;
+}
+
+static void fts_update_gesture_state(struct fts_ts_data *ts_data, int bit,
+                                     bool enable)
+{
+    u8 mask = (bit == 0) ? FTS_GESTURE_DOUBLETAP : FTS_GESTURE_AOD;
+
+    mutex_lock(&ts_data->input_dev->mutex);
+    if (enable) {
+        ts_data->gesture_status |= 1 << bit;
+        ts_data->gesture_cmd |= mask;
+    } else {
+        ts_data->gesture_status &= ~(1 << bit);
+        ts_data->gesture_cmd &= ~mask;
+    }
+
+    if (ts_data->suspended) {
+        FTS_INFO("tp suspended, delay gesture state:0x%02X, cmd:0x%02X",
+                 ts_data->gesture_status, ts_data->gesture_cmd);
+        ts_data->gesture_cmd_delay = true;
+        mutex_unlock(&ts_data->input_dev->mutex);
+        return;
+    }
+
+    FTS_INFO("doubletap:%d aod:%d, gesture_support:%d",
+             ts_data->gesture_status & 0x01,
+             (ts_data->gesture_status >> 1) & 0x01,
+             ts_data->gesture_status != 0);
+    ts_data->gesture_support =
+        ts_data->gesture_status != 0 ? ENABLE : DISABLE;
+    mutex_unlock(&ts_data->input_dev->mutex);
+}
+
+static void fts_restore_mode_value(int mode, int value_type)
+{
+    nothing_intf.touch_mode[mode][SET_CUR_VALUE] =
+        nothing_intf.touch_mode[mode][value_type];
+}
+
+static void fts_restore_normal_mode(void)
+{
+    int i;
+
+    for (i = 0; i <= Touch_Panel_Orientation; i++) {
+        if (i != Touch_Panel_Orientation)
+            fts_restore_mode_value(i, GET_DEF_VALUE);
+    }
+}
+
+static void fts_update_touchmode_data(struct fts_ts_data *ts_data)
+{
+    int ret = 0;
+    int mode = 0;
+    u8 mode_set_value = 0;
+    bool game_mode_state_change = false;
+    u8 cmd[7] = { FTS_REG_GAMEMODE, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+
+    if (ts_data->suspended || ts_data->fw_loading) {
+        FTS_DEBUG("tp suspended/fw upgrading, skip touch mode update");
+        return;
+    }
+
+    pm_stay_awake(ts_data->dev);
+    mutex_lock(&ts_data->cmd_update_mutex);
+
+    cmd[1] = (u8)nothing_intf.touch_mode[Touch_Game_Mode][SET_CUR_VALUE];
+    cmd[2] = (u8)(nothing_intf.touch_mode[Touch_Active_MODE][SET_CUR_VALUE] ? 30 : 3);
+    cmd[3] = (u8)(2 + nothing_intf.touch_mode[Touch_Tolerance][SET_CUR_VALUE] * 10);
+    cmd[4] = (u8)(2 + nothing_intf.touch_mode[Touch_UP_THRESHOLD][SET_CUR_VALUE] * 10);
+    cmd[5] = (u8)(2 + nothing_intf.touch_mode[Touch_Aim_Sensitivity][SET_CUR_VALUE] * 10);
+    cmd[6] = (u8)(2 + nothing_intf.touch_mode[Touch_Tap_Stability][SET_CUR_VALUE] * 10);
+
+    ret = fts_write(cmd, sizeof(cmd));
+    if (ret < 0) {
+        FTS_ERROR("write game mode parameter failed");
+    } else {
+        FTS_INFO("game mode cmd: %02X %02X %02X %02X %02X %02X %02X",
+                 cmd[0], cmd[1], cmd[2], cmd[3], cmd[4], cmd[5], cmd[6]);
+        if (nothing_intf.touch_mode[Touch_Game_Mode][GET_CUR_VALUE] !=
+            nothing_intf.touch_mode[Touch_Game_Mode][SET_CUR_VALUE]) {
+            ts_data->gamemode_enabled =
+                !!nothing_intf.touch_mode[Touch_Game_Mode][SET_CUR_VALUE];
+            game_mode_state_change = true;
+        }
+        for (mode = Touch_Game_Mode; mode <= Touch_Expert_Mode; mode++)
+            nothing_intf.touch_mode[mode][GET_CUR_VALUE] =
+                nothing_intf.touch_mode[mode][SET_CUR_VALUE];
+    }
+
+    mode = Touch_Panel_Orientation;
+    mode_set_value = nothing_intf.touch_mode[mode][SET_CUR_VALUE];
+    if (mode_set_value != nothing_intf.touch_mode[mode][GET_CUR_VALUE] ||
+        game_mode_state_change) {
+        if (mode_set_value == PANEL_ORIENTATION_DEGREE_0 ||
+            mode_set_value == PANEL_ORIENTATION_DEGREE_180)
+            mode_set_value = ORIENTATION_0_OR_180;
+        else if (mode_set_value == PANEL_ORIENTATION_DEGREE_90)
+            mode_set_value = ts_data->gamemode_enabled ?
+                             GAME_ORIENTATION_90 : NORMAL_ORIENTATION_90;
+        else if (mode_set_value == PANEL_ORIENTATION_DEGREE_270)
+            mode_set_value = ts_data->gamemode_enabled ?
+                             GAME_ORIENTATION_270 : NORMAL_ORIENTATION_270;
+        ret = fts_write_reg(FTS_REG_ORIENTATION, mode_set_value);
+        if (ret < 0)
+            FTS_ERROR("write orientation reg failed");
+        else
+            nothing_intf.touch_mode[mode][GET_CUR_VALUE] =
+                nothing_intf.touch_mode[mode][SET_CUR_VALUE];
+    }
+
+    mode = Touch_Edge_Filter;
+    mode_set_value = nothing_intf.touch_mode[mode][SET_CUR_VALUE];
+    if (mode_set_value != nothing_intf.touch_mode[mode][GET_CUR_VALUE]) {
+        ret = fts_write_reg(FTS_REG_EDGE_FILTER_LEVEL, mode_set_value);
+        if (ret < 0)
+            FTS_ERROR("write edge filter reg failed");
+        else
+            nothing_intf.touch_mode[mode][GET_CUR_VALUE] =
+                nothing_intf.touch_mode[mode][SET_CUR_VALUE];
+    }
+
+    mutex_unlock(&ts_data->cmd_update_mutex);
+    pm_relax(ts_data->dev);
+}
+
+static int fts_set_cur_value(int mode, int value)
+{
+    if (!fts_data || mode < 0) {
+        FTS_ERROR("fts_data is NULL or invalid mode");
+        return -1;
+    }
+
+    FTS_INFO("touch mode:%d, value:%d", mode, value);
+
+    if (mode >= Touch_Mode_NUM) {
+        FTS_ERROR("mode is error:%d", mode);
+        return -EINVAL;
+    }
+
+    if (mode == Touch_Doubletap_Mode && value >= 0) {
+        fts_update_gesture_state(fts_data, 0, value != 0 ? true : false);
+        return 0;
+    }
+
+    if (mode == Touch_Aod_Enable && value >= 0) {
+        fts_update_gesture_state(fts_data, 1, value != 0 ? true : false);
+        return 0;
+    }
+
+    if (mode == Touch_Expert_Mode)
+        fts_data->is_expert_mode = true;
+    else if (mode >= Touch_UP_THRESHOLD && mode <= Touch_Tap_Stability)
+        fts_data->is_expert_mode = false;
+
+    if (mode > Touch_Panel_Orientation) {
+        FTS_ERROR("game mode:%d don't support", mode);
+        return -EINVAL;
+    }
+
+    nothing_intf.touch_mode[mode][SET_CUR_VALUE] = value;
+    if (nothing_intf.touch_mode[mode][SET_CUR_VALUE] >
+        nothing_intf.touch_mode[mode][GET_MAX_VALUE])
+        nothing_intf.touch_mode[mode][SET_CUR_VALUE] =
+            nothing_intf.touch_mode[mode][GET_MAX_VALUE];
+    else if (nothing_intf.touch_mode[mode][SET_CUR_VALUE] <
+             nothing_intf.touch_mode[mode][GET_MIN_VALUE])
+        nothing_intf.touch_mode[mode][SET_CUR_VALUE] =
+            nothing_intf.touch_mode[mode][GET_MIN_VALUE];
+
+    fts_update_touchmode_data(fts_data);
+
+    return 0;
+}
+
+static int fts_get_mode_value(int mode, int value_type)
+{
+    int value = -1;
+
+    if (mode < Touch_Mode_NUM && mode >= 0)
+        value = nothing_intf.touch_mode[mode][value_type];
+    else
+        FTS_ERROR("mode:%d don't support", mode);
+
+    return value;
+}
+
+static int fts_get_mode_all(int mode, int *value)
+{
+    if (mode < Touch_Mode_NUM && mode >= 0) {
+        value[0] = nothing_intf.touch_mode[mode][GET_CUR_VALUE];
+        value[1] = nothing_intf.touch_mode[mode][GET_DEF_VALUE];
+        value[2] = nothing_intf.touch_mode[mode][GET_MIN_VALUE];
+        value[3] = nothing_intf.touch_mode[mode][GET_MAX_VALUE];
+    } else {
+        FTS_ERROR("mode:%d don't support", mode);
+    }
+
+    return 0;
+}
+
+static int fts_reset_mode(int mode)
+{
+    FTS_INFO("mode:%d reset", mode);
+
+    if (mode == Touch_Game_Mode) {
+        fts_restore_normal_mode();
+        fts_data->gamemode_enabled = false;
+        fts_data->is_expert_mode = false;
+    } else if (mode < Touch_Report_Rate) {
+        fts_restore_mode_value(mode, GET_DEF_VALUE);
+    } else {
+        FTS_ERROR("mode:%d don't support", mode);
+    }
+
+    fts_update_touchmode_data(fts_data);
+
+    return 0;
+}
+
+static void fts_touchmode_recovery(struct fts_ts_data *ts_data)
+{
+    nothing_intf.touch_mode[Touch_Panel_Orientation][GET_CUR_VALUE] = -1;
+    nothing_intf.touch_mode[Touch_Edge_Filter][GET_CUR_VALUE] = -1;
+    fts_update_touchmode_data(ts_data);
+}
+
+static void fts_init_touchmode_data(void)
+{
+    /* Touch Game Mode Switch */
+    nothing_intf.touch_mode[Touch_Game_Mode][GET_MAX_VALUE] = 1;
+    nothing_intf.touch_mode[Touch_Game_Mode][GET_MIN_VALUE] = 0;
+    nothing_intf.touch_mode[Touch_Game_Mode][GET_DEF_VALUE] = 0;
+    nothing_intf.touch_mode[Touch_Game_Mode][SET_CUR_VALUE] = 0;
+    nothing_intf.touch_mode[Touch_Game_Mode][GET_CUR_VALUE] = 0;
+
+    /* Acitve Mode */
+    nothing_intf.touch_mode[Touch_Active_MODE][GET_MAX_VALUE] = 1;
+    nothing_intf.touch_mode[Touch_Active_MODE][GET_MIN_VALUE] = 0;
+    nothing_intf.touch_mode[Touch_Active_MODE][GET_DEF_VALUE] = 0;
+    nothing_intf.touch_mode[Touch_Active_MODE][SET_CUR_VALUE] = 0;
+    nothing_intf.touch_mode[Touch_Active_MODE][GET_CUR_VALUE] = 0;
+
+    /* tap sensitivity / UP_THRESHOLD */
+    nothing_intf.touch_mode[Touch_UP_THRESHOLD][GET_MAX_VALUE] = 4;
+    nothing_intf.touch_mode[Touch_UP_THRESHOLD][GET_MIN_VALUE] = 0;
+    nothing_intf.touch_mode[Touch_UP_THRESHOLD][GET_DEF_VALUE] = 2;
+    nothing_intf.touch_mode[Touch_UP_THRESHOLD][SET_CUR_VALUE] = 0;
+    nothing_intf.touch_mode[Touch_UP_THRESHOLD][GET_CUR_VALUE] = 0;
+
+    /* latency / Tolerance */
+    nothing_intf.touch_mode[Touch_Tolerance][GET_MAX_VALUE] = 4;
+    nothing_intf.touch_mode[Touch_Tolerance][GET_MIN_VALUE] = 0;
+    nothing_intf.touch_mode[Touch_Tolerance][GET_DEF_VALUE] = 2;
+    nothing_intf.touch_mode[Touch_Tolerance][SET_CUR_VALUE] = 0;
+    nothing_intf.touch_mode[Touch_Tolerance][GET_CUR_VALUE] = 0;
+
+    /* aim sensitivity */
+    nothing_intf.touch_mode[Touch_Aim_Sensitivity][GET_MAX_VALUE] = 4;
+    nothing_intf.touch_mode[Touch_Aim_Sensitivity][GET_MIN_VALUE] = 0;
+    nothing_intf.touch_mode[Touch_Aim_Sensitivity][GET_DEF_VALUE] = 0;
+    nothing_intf.touch_mode[Touch_Aim_Sensitivity][SET_CUR_VALUE] = 0;
+    nothing_intf.touch_mode[Touch_Aim_Sensitivity][GET_CUR_VALUE] = 0;
+
+    /* tap stability */
+    nothing_intf.touch_mode[Touch_Tap_Stability][GET_MAX_VALUE] = 4;
+    nothing_intf.touch_mode[Touch_Tap_Stability][GET_MIN_VALUE] = 0;
+    nothing_intf.touch_mode[Touch_Tap_Stability][GET_DEF_VALUE] = 0;
+    nothing_intf.touch_mode[Touch_Tap_Stability][SET_CUR_VALUE] = 0;
+    nothing_intf.touch_mode[Touch_Tap_Stability][GET_CUR_VALUE] = 0;
+
+    /* edge filter */
+    nothing_intf.touch_mode[Touch_Edge_Filter][GET_MAX_VALUE] = 3;
+    nothing_intf.touch_mode[Touch_Edge_Filter][GET_MIN_VALUE] = 0;
+    nothing_intf.touch_mode[Touch_Edge_Filter][GET_DEF_VALUE] = 2;
+    nothing_intf.touch_mode[Touch_Edge_Filter][SET_CUR_VALUE] = 2;
+    nothing_intf.touch_mode[Touch_Edge_Filter][GET_CUR_VALUE] = 2;
+
+    /* orientation */
+    nothing_intf.touch_mode[Touch_Panel_Orientation][GET_MAX_VALUE] = 3;
+    nothing_intf.touch_mode[Touch_Panel_Orientation][GET_MIN_VALUE] = 0;
+    nothing_intf.touch_mode[Touch_Panel_Orientation][GET_DEF_VALUE] = 0;
+    nothing_intf.touch_mode[Touch_Panel_Orientation][SET_CUR_VALUE] = 0;
+    nothing_intf.touch_mode[Touch_Panel_Orientation][GET_CUR_VALUE] = 0;
+
+    /* expert mode */
+    nothing_intf.touch_mode[Touch_Expert_Mode][GET_MAX_VALUE] = EXPERT_ARRAY_SIZE;
+    nothing_intf.touch_mode[Touch_Expert_Mode][GET_MIN_VALUE] = 1;
+    nothing_intf.touch_mode[Touch_Expert_Mode][GET_DEF_VALUE] = 1;
+    nothing_intf.touch_mode[Touch_Expert_Mode][SET_CUR_VALUE] = 1;
+    nothing_intf.touch_mode[Touch_Expert_Mode][GET_CUR_VALUE] = 1;
+
+    FTS_INFO("touch mode value init done");
+}
+
+static int fts_palm_sensor_cmd(int value)
+{
+    int ret = 0;
+
+    ret = fts_write_reg(FTS_PALM_EN, value ? FTS_PALM_ON : FTS_PALM_OFF);
+    if (ret < 0)
+        FTS_ERROR("set palm sensor switch failed!");
+    else
+        FTS_INFO("set palm sensor switch: %d", value);
+
+    return ret;
+}
+
+static int fts_read_palm_data(void)
+{
+    int ret = 0;
+    u8 reg_value = 0;
+
+    ret = fts_read_reg(FTS_PALM_DATA, &reg_value);
+    if (ret < 0) {
+        FTS_ERROR("read palm data error");
+        return -EINVAL;
+    }
+
+    if (reg_value == FTS_PALM_ON)
+        update_palm_sensor_value(1);
+    else if (reg_value == FTS_PALM_OFF)
+        update_palm_sensor_value(0);
+
+    if (reg_value == FTS_PALM_ON || reg_value == FTS_PALM_OFF)
+        FTS_DEBUG("palm data:0x%02X", reg_value);
+
+    return 0;
+}
+
+static int fts_palm_sensor_write(int value)
+{
+    if (!fts_data)
+        return -EINVAL;
+
+    fts_data->palm_sensor_switch = value;
+
+    if (fts_data->suspended)
+        return 0;
+
+    return fts_palm_sensor_cmd(value);
+}
+
+static u8 fts_panel_vendor_read(void)
+{
+    return fts_data->lockdown_info[0];
+}
+
+static u8 fts_panel_color_read(void)
+{
+    return fts_data->lockdown_info[2];
+}
+
+static u8 fts_panel_display_read(void)
+{
+    return fts_data->lockdown_info[1];
+}
+
+static char fts_touch_vendor_read(void)
+{
+    return '3';
+}
+
+static void fts_init_nothing_touchfeature(struct fts_ts_data *ts_data)
+{
+    mutex_init(&ts_data->cmd_update_mutex);
+    ts_data->gesture_status = 0;
+    ts_data->gesture_cmd = 0;
+    ts_data->gesture_support = DISABLE; /* enabled via doubletap/AOD nodes */
+    memset(&nothing_intf, 0x00, sizeof(struct nothing_touch_interface));
+    nothing_intf.setModeValue = fts_set_cur_value;
+    nothing_intf.getModeValue = fts_get_mode_value;
+    nothing_intf.resetMode = fts_reset_mode;
+    nothing_intf.getModeAll = fts_get_mode_all;
+    nothing_intf.panel_vendor_read = fts_panel_vendor_read;
+    nothing_intf.panel_color_read = fts_panel_color_read;
+    nothing_intf.panel_display_read = fts_panel_display_read;
+    nothing_intf.touch_vendor_read = fts_touch_vendor_read;
+    nothing_intf.palm_sensor_write = fts_palm_sensor_write;
+
+    fts_init_touchmode_data();
+    nothingtouch_register_modedata(0, &nothing_intf);
+}
+#endif /* FTS_NOTHING_TOUCHFEATURE */
 
 int fts_check_cid(struct fts_ts_data *ts_data, u8 id_h)
 {
@@ -156,10 +599,9 @@ void fts_tp_state_recovery(struct fts_ts_data *ts_data)
     /* recover TP gesture state 0xD0 */
     fts_gesture_recovery(ts_data);
 #ifdef FTS_NOTHING_TOUCHFEATURE
-    /* recover TP game mode state */
-    fts_game_mode_recovery(ts_data);
-    /* recover TP palm mode state */
-    fts_palm_mode_recovery(ts_data);
+    /* recover palm sensor state */
+    if (ts_data->palm_sensor_switch)
+        fts_palm_sensor_cmd(1);
 #endif
     FTS_FUNC_EXIT();
 }
@@ -173,12 +615,7 @@ int fts_reset_proc(struct fts_ts_data *ts_data,int hdelayms)
     if (hdelayms) {
         msleep(hdelayms);
     }
-#ifdef FTS_TOUCHSCREEN_FOD
-    if (ts_data->fod_status != -1) {
-        FTS_INFO("fod_status = %d", ts_data->fod_status);
-        fts_fod_recovery(ts_data);
-    }
-#endif
+    ts_data->fod_info.fp_down_report = 0;
     return 0;
 }
 
@@ -437,11 +874,6 @@ void fts_release_all_finger(void)
     u32 finger_count = 0;
     u32 max_touches = ts_data->pdata->max_touch_number;
 #endif
-#ifdef FTS_TOUCHSCREEN_FOD
-    ts_data->finger_in_fod = false;
-    ts_data->overlap_area = 0;
-    FTS_INFO("finger_in_fod = %d", ts_data->finger_in_fod);
-#endif
 
     mutex_lock(&ts_data->report_mutex);
 #if FTS_MT_PROTOCOL_B_EN
@@ -530,21 +962,9 @@ static int fts_input_report_b(struct fts_ts_data *ts_data, struct ts_event *even
 #if FTS_REPORT_PRESSURE_EN
             input_report_abs(input_dev, ABS_MT_PRESSURE, events[i].p);
 #endif
-#ifdef FTS_TOUCHSCREEN_FOD
-            if (!ts_data->fod_finger_skip && ts_data->overlap_area == 100
-                && !ts_data->suspended) {
-                /* only valid when the panel has been resumed */
-                input_report_key(input_dev, BTN_INFO, 1);
-                FTS_INFO("Report_0x152 resume DOWN");
-            }
-            input_report_abs(input_dev, ABS_MT_WIDTH_MINOR, ts_data->overlap_area);
-#endif
             input_report_abs(input_dev, ABS_MT_TOUCH_MAJOR, events[i].area);
             input_report_abs(input_dev, ABS_MT_POSITION_X, events[i].x);
             input_report_abs(input_dev, ABS_MT_POSITION_Y, events[i].y);
-#ifdef FTS_NOTHING_TOUCHFEATURE
-            last_touch_events_collect(events[i].id, 1);
-#endif
 
             touch_down_point_cur |= (1 << events[i].id);
             touch_point_pre |= (1 << events[i].id);
@@ -558,9 +978,6 @@ static int fts_input_report_b(struct fts_ts_data *ts_data, struct ts_event *even
         } else {
             input_mt_slot(input_dev, events[i].id);
             input_mt_report_slot_state(input_dev, MT_TOOL_FINGER, false);
-#ifdef FTS_NOTHING_TOUCHFEATURE
-            last_touch_events_collect(events[i].id, 0);
-#endif
             touch_point_pre &= ~(1 << events[i].id);
             if (ts_data->log_level >= 1) FTS_DEBUG("[B]P%d UP!", events[i].id);
         }
@@ -572,9 +989,6 @@ static int fts_input_report_b(struct fts_ts_data *ts_data, struct ts_event *even
                 if (ts_data->log_level >= 1) FTS_DEBUG("[B]P%d UP!", i);
                 input_mt_slot(input_dev, i);
                 input_mt_report_slot_state(input_dev, MT_TOOL_FINGER, false);
-#ifdef FTS_NOTHING_TOUCHFEATURE
-                last_touch_events_collect(i, 0);
-#endif
             }
         }
     }
@@ -714,114 +1128,6 @@ static int fts_input_pen_report(struct fts_ts_data *ts_data, u8 *pen_buf)
 }
 #endif
 
-#ifdef FTS_TOUCHSCREEN_FOD
-static int fts_read_and_report_foddata(struct fts_ts_data *data)
-{
-    u8 buf[FTS_REG_FOD_INFO_LEN] = { 0 };
-    u8 addr = FTS_REG_FOD_INFO;
-    int ret;
-    int x, y, z;
-
-    ret = fts_read(&addr, 1, buf, FTS_REG_FOD_INFO_LEN);
-    if (ret < 0) {
-        FTS_ERROR("read fod failed, ret:%d", ret);
-        return ret;
-    }
-
-    /*
-     * buf[0]: point id
-     * buf[1]: event type, 0x26 is fod pointer event
-     * buf[2]: touch area/fod sensor area
-     * buf[3]: touch area
-     * buf[4-7]: x,y position
-     * buf[8]: pointer up or down, 0 is down, 1 is up
-     */
-    switch (buf[1]) {
-    case 0x26:
-        x = (buf[4] << 8) | buf[5];
-        y = (buf[6] << 8) | buf[7];
-        z = buf[3];
-        FTS_DEBUG("read fod data: 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x x:%d y:%d",
-                  buf[0], buf[1], buf[2], buf[3], buf[8], x, y);
-        if (buf[8] == 0) {
-            mutex_lock(&data->report_mutex);
-            update_fod_press_status(1);
-            if (!data->fod_finger_skip)
-                data->overlap_area = 100;
-            if (data->old_point_id != buf[0]) {
-                if (data->old_point_id == 0xff)
-                    data->old_point_id = buf[0];
-                else
-                    data->point_id_changed = true;
-            }
-            data->finger_in_fod = true;
-            if (data->suspended && data->fod_status == 0) {
-                FTS_INFO("Panel off and fod status:%d, don't report touch down event",
-                         data->fod_status);
-                mutex_unlock(&data->report_mutex);
-                return 0;
-            }
-            if (!data->suspended) {
-                /* value and BTN_INFO are reported in fts_input_report_b */
-                mutex_unlock(&data->report_mutex);
-                return -EINVAL;
-            }
-            if (data->nonui_status == 2) {
-                FTS_INFO("nonui_status is two, don't report BTN_INFO");
-                mutex_unlock(&data->report_mutex);
-                return 0;
-            }
-
-            if (!data->fod_finger_skip && data->finger_in_fod) {
-                input_mt_slot(data->input_dev, buf[0]);
-                input_mt_report_slot_state(data->input_dev, MT_TOOL_FINGER, 1);
-                input_report_key(data->input_dev, BTN_INFO, 1);
-                input_report_key(data->input_dev, BTN_TOUCH, 1);
-                input_report_key(data->input_dev, BTN_TOOL_FINGER, 1);
-                input_report_abs(data->input_dev, ABS_MT_POSITION_X, x);
-                input_report_abs(data->input_dev, ABS_MT_POSITION_Y, y);
-                input_report_abs(data->input_dev, ABS_MT_TOUCH_MAJOR, z);
-                input_report_abs(data->input_dev, ABS_MT_WIDTH_MAJOR,
-                                 data->overlap_area);
-                input_report_abs(data->input_dev, ABS_MT_WIDTH_MINOR,
-                                 data->overlap_area);
-                input_report_abs(data->input_dev, ABS_MT_PRESSURE, z);
-                input_sync(data->input_dev);
-                FTS_INFO("Report_0x152 suspend DOWN report_area %d success",
-                         data->overlap_area);
-            }
-            mutex_unlock(&data->report_mutex);
-        } else {
-            update_fod_press_status(0);
-            input_report_key(data->input_dev, BTN_INFO, 0);
-            input_sync(data->input_dev);
-            data->finger_in_fod = false;
-            data->fod_finger_skip = false;
-            data->old_point_id = 0xff;
-            data->point_id_changed = false;
-            FTS_INFO("Report_0x152 UP for fingerprint");
-            data->overlap_area = 0;
-            if (!data->suspended)
-                return -EINVAL;
-            mutex_lock(&data->report_mutex);
-            input_mt_slot(data->input_dev, buf[0]);
-            input_mt_report_slot_state(data->input_dev, MT_TOOL_FINGER, 0);
-            input_report_key(data->input_dev, BTN_TOUCH, 0);
-            input_report_abs(data->input_dev, ABS_MT_TRACKING_ID, -1);
-            input_sync(data->input_dev);
-            mutex_unlock(&data->report_mutex);
-        }
-        break;
-    default:
-        data->overlap_area = 0;
-        if (!data->suspended)
-            return -EINVAL;
-        break;
-    }
-    return 0;
-}
-#endif
-
 static int fts_read_touchdata(struct fts_ts_data *ts_data, u8 *buf)
 {
     int ret = 0;
@@ -832,10 +1138,6 @@ static int fts_read_touchdata(struct fts_ts_data *ts_data, u8 *buf)
 #ifdef FTS_NOTHING_TOUCHFEATURE
     if (ts_data->palm_sensor_switch)
         fts_read_palm_data();
-#endif
-#ifdef FTS_TOUCHSCREEN_FOD
-    if (FTS_FOD_ENABLED(ts_data))
-        fts_read_and_report_foddata(ts_data);
 #endif
 
     if (((0xEF == buf[1]) && (0xEF == buf[2]) && (0xEF == buf[3]))
@@ -1211,13 +1513,6 @@ static int fts_input_init(struct fts_ts_data *ts_data)
     input_set_abs_params(input_dev, ABS_MT_TOUCH_MAJOR, 0, 0xFF, 0, 0);
 #if FTS_REPORT_PRESSURE_EN
     input_set_abs_params(input_dev, ABS_MT_PRESSURE, 0, 0xFF, 0, 0);
-#endif
-#ifdef FTS_TOUCHSCREEN_FOD
-    input_set_capability(input_dev, EV_KEY, BTN_INFO);
-    input_set_abs_params(input_dev, ABS_MT_WIDTH_MAJOR, pdata->x_min,
-                         pdata->x_max - 1, 0, 0);
-    input_set_abs_params(input_dev, ABS_MT_WIDTH_MINOR, pdata->x_min,
-                         pdata->x_max - 1, 0, 0);
 #endif
 
     ret = input_register_device(input_dev);
@@ -1622,7 +1917,6 @@ static int fts_parse_dt(struct device *dev, struct fts_ts_platform_data *pdata)
     int ret = 0;
     struct device_node *np = dev->of_node;
     u32 temp_val = 0;
-    int i = 0;
 
     FTS_FUNC_ENTER();
 
@@ -1692,42 +1986,8 @@ static int fts_parse_dt(struct device *dev, struct fts_ts_platform_data *pdata)
     FTS_INFO("max touch number:%d, irq gpio:%d, reset gpio:%d",
              pdata->max_touch_number, pdata->irq_gpio, pdata->reset_gpio);
 
-#ifdef FTS_NOTHING_TOUCHFEATURE
-    ret = of_property_read_u32_array(np, "focaltech,touch-def-array",
-                                     pdata->touch_def_array, 4);
-    if (ret < 0) {
-        FTS_ERROR("Unable to get touch default array, use default");
-        for (i = 0; i < 4; i++)
-            pdata->touch_def_array[i] = 3;
-    }
-
-    ret = of_property_read_u32_array(np, "focaltech,touch-range-array",
-                                     pdata->touch_range_array, 5);
-    if (ret < 0) {
-        FTS_ERROR("Unable to get touch range array, use default");
-        for (i = 0; i < 5; i++)
-            pdata->touch_range_array[i] = i + 1;
-    }
-
-    ret = of_property_read_u32_array(np, "focaltech,touch-expert-array",
-                                     pdata->touch_expert_array,
-                                     4 * EXPERT_ARRAY_SIZE);
-    if (ret < 0) {
-        FTS_ERROR("Unable to get touch expert array, use default");
-        memset(pdata->touch_expert_array, 0, sizeof(pdata->touch_expert_array));
-    }
-#endif
-
     FTS_FUNC_EXIT();
     return 0;
-}
-
-static void fts_suspend_work(struct work_struct *work)
-{
-    struct fts_ts_data *ts_data = container_of(work, struct fts_ts_data,
-                                  suspend_work);
-
-    fts_ts_suspend(ts_data->dev);
 }
 
 static void fts_resume_work(struct work_struct *work)
@@ -1738,582 +1998,196 @@ static void fts_resume_work(struct work_struct *work)
     fts_ts_resume(ts_data->dev);
 }
 
-/* Supplies that report the plug state, see qti_battery_charger */
-static const char * const fts_charger_psy_names[] = { "usb", "wireless" };
-
-static bool fts_is_charger_psy(struct power_supply *psy)
+#if defined(CONFIG_FB)
+static int fb_notifier_callback(struct notifier_block *self,
+                                unsigned long event, void *data)
 {
-    int i;
+    struct fb_event *evdata = data;
+    int *blank = NULL;
+    struct fts_ts_data *ts_data = container_of(self, struct fts_ts_data,
+                                  fb_notif);
 
-    for (i = 0; i < ARRAY_SIZE(fts_charger_psy_names); i++) {
-        if (!strcmp(psy->desc->name, fts_charger_psy_names[i]))
-            return true;
+    if (!evdata) {
+        FTS_ERROR("evdata is null");
+        return 0;
     }
 
-    return false;
-}
+    if (!(event == FB_EARLY_EVENT_BLANK || event == FB_EVENT_BLANK)) {
+        FTS_INFO("event(%lu) do not need process\n", event);
+        return 0;
+    }
 
-/*
- * Return 1 if any charger supply is online, 0 if none is, or a negative
- * errno if no supply could be read (not registered yet, or not supported)
- */
-static int fts_get_charging_status(void)
-{
-    struct power_supply *psy;
-    union power_supply_propval val;
-    int i;
-    int ret;
-    int readable = 0;
-    int online = 0;
-
-    for (i = 0; i < ARRAY_SIZE(fts_charger_psy_names); i++) {
-        psy = power_supply_get_by_name(fts_charger_psy_names[i]);
-        if (!psy)
-            continue;
-
-        ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &val);
-        power_supply_put(psy);
-        if (ret < 0) {
-            FTS_ERROR("Couldn't get %s online status, rc=%d",
-                      fts_charger_psy_names[i], ret);
-            continue;
+    blank = evdata->data;
+    FTS_INFO("FB event:%lu,blank:%d", event, *blank);
+    switch (*blank) {
+    case FB_BLANK_UNBLANK:
+        if (FB_EARLY_EVENT_BLANK == event) {
+            FTS_INFO("resume: event = %lu, not care\n", event);
+        } else if (FB_EVENT_BLANK == event) {
+            queue_work(fts_data->ts_workqueue, &fts_data->resume_work);
         }
-
-        readable++;
-        if (val.intval)
-            online = 1;
-    }
-
-    return readable ? online : -ENODEV;
-}
-
-/*
- * Write 1/0 to Touch IC 0x8B register depending on whether it is in charge state
- */
-static void fts_power_supply_work(struct work_struct *work)
-{
-    int ret = 0;
-    struct fts_ts_data *ts_data = container_of(work, struct fts_ts_data,
-                                  power_supply_work);
-    int charger_status;
-
-#if defined(CONFIG_PM) && FTS_PATCH_COMERR_PM
-    if (ts_data->pm_suspend) {
-        FTS_ERROR("TP is in suspend mode, don't set usb status!");
-        return;
-    }
-#endif
-    pm_stay_awake(ts_data->dev);
-
-    charger_status = fts_get_charging_status();
-    if (charger_status < 0)
-        goto out;
-
-    if (charger_status != ts_data->charger_status) {
-        FTS_INFO("charger %s", charger_status ? "in" : "out");
-        ts_data->charger_status = charger_status;
-
-        /* resume applies the state if the TP is suspended */
-        if (ts_data->suspended)
-            goto out;
-
-        ret = fts_write_reg(FTS_REG_CHARGER_MODE_EN, charger_status);
-        if (ret < 0) {
-            FTS_ERROR("failed to set power supply status:%d", charger_status);
-            ts_data->charger_status = -1;
-        } else {
-            FTS_INFO("success to set power supply status:%d", charger_status);
+        break;
+    case FB_BLANK_POWERDOWN:
+        if (FB_EARLY_EVENT_BLANK == event) {
+            cancel_work_sync(&fts_data->resume_work);
+            fts_ts_suspend(ts_data->dev);
+        } else if (FB_EVENT_BLANK == event) {
+            FTS_INFO("suspend: event = %lu, not care\n", event);
         }
+        break;
+    default:
+        FTS_INFO("FB BLANK(%d) do not need process\n", *blank);
+        break;
     }
 
-out:
-    pm_relax(ts_data->dev);
+    return 0;
 }
-
-static int fts_power_supply_callback(struct notifier_block *nb,
-                                     unsigned long event, void *ptr)
-{
-    struct fts_ts_data *ts_data = container_of(nb, struct fts_ts_data,
-                                  power_supply_notifier);
-    struct power_supply *psy = ptr;
-
-    /*
-     * Reading a supply is a round trip to the PMIC, so ignore battery
-     * updates unless the state is still unknown
-     */
-    if (ts_data->charger_status >= 0 && !fts_is_charger_psy(psy))
-        return NOTIFY_DONE;
-
-    schedule_work(&ts_data->power_supply_work);
-
-    return NOTIFY_DONE;
-}
-
-#ifdef CONFIG_DRM_PANEL
+#elif defined(CONFIG_DRM)
+#if defined(CONFIG_DRM_PANEL)
 static struct drm_panel *active_panel;
 
 static int drm_check_dt(struct device_node *np)
 {
-    int i;
-    int count;
-    struct device_node *node;
-    struct drm_panel *panel;
+    int i = 0;
+    int count = 0;
+    struct device_node *node = NULL;
+    struct drm_panel *panel = NULL;
 
     count = of_count_phandle_with_args(np, "panel", NULL);
-    if (count <= 0)
-        return 0;
+    if (count <= 0) {
+        FTS_ERROR("find drm_panel count(%d) fail", count);
+        return -ENODEV;
+    }
 
     for (i = 0; i < count; i++) {
         node = of_parse_phandle(np, "panel", i);
         panel = of_drm_find_panel(node);
         of_node_put(node);
         if (!IS_ERR(panel)) {
+            FTS_INFO("find drm_panel successfully");
             active_panel = panel;
             return 0;
         }
     }
 
-    return PTR_ERR(panel);
+    FTS_ERROR("no find drm_panel");
+    return -ENODEV;
 }
 
 static int drm_notifier_callback(struct notifier_block *self,
                                  unsigned long event, void *data)
 {
-    struct fts_ts_data *ts_data = container_of(self, struct fts_ts_data,
-                                  drm_notifier);
     struct drm_panel_notifier *evdata = data;
-    int *blank;
+    int *blank = NULL;
+    struct fts_ts_data *ts_data = container_of(self, struct fts_ts_data,
+                                  fb_notif);
+    if (!evdata) {
+        FTS_ERROR("evdata is null");
+        return 0;
+    }
 
-    if (!evdata || !evdata->data)
-        return NOTIFY_DONE;
+    if (!((event == DRM_PANEL_EARLY_EVENT_BLANK )
+          || (event == DRM_PANEL_EVENT_BLANK))) {
+        FTS_INFO("event(%lu) do not need process\n", event);
+        return 0;
+    }
 
     blank = evdata->data;
+    FTS_INFO("DRM event:%lu,blank:%d", event, *blank);
     switch (*blank) {
-    case DRM_PANEL_BLANK_POWERDOWN:
-#ifdef FTS_TOUCHSCREEN_FOD
-        if (ts_data->finger_in_fod && FTS_FOD_ENABLED(ts_data))
-            ts_data->fod_finger_skip = true;
-#endif
-        fallthrough;
-    case DRM_PANEL_BLANK_LP:
-        if (event == DRM_PANEL_EARLY_EVENT_BLANK) {
-            flush_workqueue(ts_data->ts_workqueue);
-            queue_work(ts_data->ts_workqueue, &ts_data->suspend_work);
+    case DRM_PANEL_BLANK_UNBLANK:
+        if (DRM_PANEL_EARLY_EVENT_BLANK == event) {
+            FTS_INFO("resume: event = %lu, not care\n", event);
+        } else if (DRM_PANEL_EVENT_BLANK == event) {
+            ts_data->blank_up = 1;
+            queue_work(fts_data->ts_workqueue, &fts_data->resume_work);
         }
         break;
-    case DRM_PANEL_BLANK_UNBLANK:
-        if (event == DRM_PANEL_EVENT_BLANK) {
-            flush_workqueue(ts_data->ts_workqueue);
-            queue_work(ts_data->ts_workqueue, &ts_data->resume_work);
+    case DRM_PANEL_BLANK_POWERDOWN:
+        if (DRM_PANEL_EARLY_EVENT_BLANK == event) {
+            cancel_work_sync(&fts_data->resume_work);
+            fts_ts_suspend(ts_data->dev);
+        } else if (DRM_PANEL_EVENT_BLANK == event) {
+            FTS_INFO("suspend: event = %lu, not care\n", event);
+        }
+        break;
+    case DRM_PANEL_BLANK_LP:
+        if (DRM_PANEL_EARLY_EVENT_BLANK == event) {
+            cancel_work_sync(&fts_data->resume_work);
+            fts_ts_suspend(ts_data->dev);
+        } else if (DRM_PANEL_EVENT_BLANK == event) {
+            FTS_INFO("suspend: event = %lu, not care\n", event);
         }
         break;
     default:
+        FTS_INFO("DRM BLANK(%d) do not need process\n", *blank);
         break;
     }
 
-    return NOTIFY_DONE;
+    return 0;
 }
-#endif
-
-#ifdef FTS_NOTHING_TOUCHFEATURE
-static struct nothing_touch_interface nothing_touch_interfaces;
-
-static void fts_update_gesture_state(struct fts_ts_data *ts_data, int bit,
-                                     bool enable)
-{
-    mutex_lock(&ts_data->input_dev->mutex);
-    if (enable)
-        ts_data->gesture_status |= 1 << bit;
-    else
-        ts_data->gesture_status &= ~(1 << bit);
-
-    if (ts_data->suspended) {
-        ts_data->gesture_cmd_delay = true;
-        FTS_INFO("TP is suspended, delay gesture state:0x%02X",
-                 ts_data->gesture_status);
-        mutex_unlock(&ts_data->input_dev->mutex);
-        return;
-    }
-
-    FTS_INFO("DoubleTap:%d SingleTap:%d FOD:%d",
-             ts_data->gesture_status & 0x01,
-             (ts_data->gesture_status >> 1) & 0x01,
-             (ts_data->gesture_status >> 2) & 0x01);
-    ts_data->gesture_support = ts_data->gesture_status != 0 ? ENABLE : DISABLE;
-    mutex_unlock(&ts_data->input_dev->mutex);
-}
-
-#ifdef FTS_TOUCHSCREEN_FOD
-static void fts_update_fod_state(struct fts_ts_data *ts_data, int status)
-{
-    ts_data->fod_status = status;
-    FTS_INFO("fod_status = %d", ts_data->fod_status);
-    fts_update_gesture_state(ts_data, GESTURE_MODE_FOD, FTS_FOD_ENABLED(ts_data));
-    if (!ts_data->suspended)
-        fts_fod_reg_write(FTS_REG_GESTURE_FOD_ON, FTS_FOD_ENABLED(ts_data));
-}
-#endif
-
-static void fts_restore_mode_value(int mode, int value_type)
-{
-    nothing_touch_interfaces.touch_mode[mode][SET_CUR_VALUE] =
-        nothing_touch_interfaces.touch_mode[mode][value_type];
-}
-
-static void fts_restore_normal_mode(void)
-{
-    int i;
-
-    for (i = 0; i <= Touch_Panel_Orientation; i++) {
-        if (i != Touch_Panel_Orientation)
-            fts_restore_mode_value(i, GET_DEF_VALUE);
-    }
-}
-
-static int fts_write_game_mode(struct fts_ts_data *ts_data)
-{
-#ifdef FTS_CMD_GAME_MODE
-    struct fts_ts_platform_data *pdata = ts_data->pdata;
-    int (*mode)[NOTHING_TOUCH_VALUE_TYPE_SIZE] = nothing_touch_interfaces.touch_mode;
-    u8 cmd[7] = { FTS_CMD_GAME_MODE, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
-    int idx;
-
-    cmd[1] = (u8)mode[Touch_Game_Mode][SET_CUR_VALUE];
-    cmd[2] = (u8)(mode[Touch_Active_MODE][SET_CUR_VALUE] ? 30 : 3);
-    if (ts_data->is_expert_mode) {
-        idx = (mode[Touch_Expert_Mode][SET_CUR_VALUE] - 1) * 4;
-        cmd[3] = (u8)pdata->touch_expert_array[idx];
-        cmd[4] = (u8)pdata->touch_expert_array[idx + 1];
-        cmd[5] = (u8)pdata->touch_expert_array[idx + 2];
-        cmd[6] = (u8)pdata->touch_expert_array[idx + 3];
-    } else {
-        cmd[3] = (u8)pdata->touch_range_array[mode[Touch_Tolerance][SET_CUR_VALUE] - 1];
-        cmd[4] = (u8)pdata->touch_range_array[mode[Touch_UP_THRESHOLD][SET_CUR_VALUE] - 1];
-        cmd[5] = (u8)pdata->touch_range_array[mode[Touch_Aim_Sensitivity][SET_CUR_VALUE] - 1];
-        cmd[6] = (u8)pdata->touch_range_array[mode[Touch_Tap_Stability][SET_CUR_VALUE] - 1];
-    }
-    FTS_INFO("update game mode cmd: %02X,%02X,%02X,%02X,%02X,%02X,%02X",
-             cmd[0], cmd[1], cmd[2], cmd[3], cmd[4], cmd[5], cmd[6]);
-    return fts_write(cmd, sizeof(cmd));
 #else
-    return 0;
-#endif
-}
-
-static void fts_update_touchmode_data(struct fts_ts_data *ts_data)
+static int drm_notifier_callback(struct notifier_block *self,
+                                 unsigned long event, void *data)
 {
-    int ret = 0;
-    int mode = 0;
-    u8 mode_set_value = 0;
-    bool game_mode_state_change = false;
-    int (*touch_mode)[NOTHING_TOUCH_VALUE_TYPE_SIZE] = nothing_touch_interfaces.touch_mode;
+    struct drm_panel_notifier *evdata = data;
+    int *blank = NULL;
+    struct fts_ts_data *ts_data = container_of(self, struct fts_ts_data,
+                                  fb_notif);
 
-#if defined(CONFIG_PM) && FTS_PATCH_COMERR_PM
-    if (ts_data && ts_data->pm_suspend) {
-        FTS_ERROR("SYSTEM is in suspend mode, don't set touch mode data");
-        return;
+    if (!evdata) {
+        FTS_ERROR("evdata is null");
+        return 0;
     }
-#endif
-    pm_stay_awake(ts_data->dev);
-    mutex_lock(&ts_data->cmd_update_mutex);
 
-    ret = fts_write_game_mode(ts_data);
-    if (ret < 0) {
-        FTS_ERROR("write game mode parameter failed");
-    } else {
-        for (mode = Touch_Game_Mode; mode <= Touch_Expert_Mode; mode++) {
-            if (mode == Touch_Game_Mode &&
-                touch_mode[mode][GET_CUR_VALUE] != touch_mode[mode][SET_CUR_VALUE]) {
-                game_mode_state_change = true;
-                ts_data->gamemode_enabled = touch_mode[mode][SET_CUR_VALUE];
-            }
-            touch_mode[mode][GET_CUR_VALUE] = touch_mode[mode][SET_CUR_VALUE];
+    if (!((event == MSM_DRM_EARLY_EVENT_BLANK )
+          || (event == MSM_DRM_EVENT_BLANK))) {
+        FTS_INFO("event(%lu) do not need process\n", event);
+        return 0;
+    }
+
+    blank = evdata->data;
+    FTS_INFO("DRM event:%lu,blank:%d", event, *blank);
+    switch (*blank) {
+    case MSM_DRM_BLANK_UNBLANK:
+        if (MSM_DRM_EARLY_EVENT_BLANK == event) {
+            FTS_INFO("resume: event = %lu, not care\n", event);
+        } else if (MSM_DRM_EVENT_BLANK == event) {
+            queue_work(fts_data->ts_workqueue, &fts_data->resume_work);
         }
-    }
-
-    mode = Touch_Panel_Orientation;
-    mode_set_value = touch_mode[mode][SET_CUR_VALUE];
-    if (mode_set_value != touch_mode[mode][GET_CUR_VALUE] || game_mode_state_change) {
-        game_mode_state_change = false;
-        if (mode_set_value == PANEL_ORIENTATION_DEGREE_0 ||
-            mode_set_value == PANEL_ORIENTATION_DEGREE_180) {
-            mode_set_value = ORIENTATION_0_OR_180;
-        } else if (mode_set_value == PANEL_ORIENTATION_DEGREE_90) {
-            mode_set_value = ts_data->gamemode_enabled ?
-                             GAME_ORIENTATION_90 : NORMAL_ORIENTATION_90;
-        } else if (mode_set_value == PANEL_ORIENTATION_DEGREE_270) {
-            mode_set_value = ts_data->gamemode_enabled ?
-                             GAME_ORIENTATION_270 : NORMAL_ORIENTATION_270;
+        break;
+    case MSM_DRM_BLANK_POWERDOWN:
+        if (MSM_DRM_EARLY_EVENT_BLANK == event) {
+            cancel_work_sync(&fts_data->resume_work);
+            fts_ts_suspend(ts_data->dev);
+        } else if (MSM_DRM_EVENT_BLANK == event) {
+            FTS_INFO("suspend: event = %lu, not care\n", event);
         }
-#ifdef FTS_REG_ORIENTATION
-        ret = fts_write_reg(FTS_REG_ORIENTATION, mode_set_value);
-        if (ret < 0) {
-            FTS_ERROR("write touch mode:%d reg failed", mode);
-            goto out;
-        }
-        FTS_INFO("write touch mode:%d, value:%d, addr:0x%02X", mode,
-                 mode_set_value, FTS_REG_ORIENTATION);
-#endif
-        touch_mode[mode][GET_CUR_VALUE] = touch_mode[mode][SET_CUR_VALUE];
+        break;
+    default:
+        FTS_INFO("DRM BLANK(%d) do not need process\n", *blank);
+        break;
     }
 
-    mode = Touch_Edge_Filter;
-    mode_set_value = touch_mode[mode][SET_CUR_VALUE];
-    if (mode_set_value != touch_mode[mode][GET_CUR_VALUE]) {
-#ifdef FTS_REG_EDGE_FILTER_LEVEL
-        ret = fts_write_reg(FTS_REG_EDGE_FILTER_LEVEL, mode_set_value);
-        if (ret < 0) {
-            FTS_ERROR("write touch mode:%d reg failed", mode);
-            goto out;
-        }
-        FTS_INFO("write touch mode:%d, value:%d, addr:0x%02X", mode,
-                 mode_set_value, FTS_REG_EDGE_FILTER_LEVEL);
-#endif
-        touch_mode[mode][GET_CUR_VALUE] = touch_mode[mode][SET_CUR_VALUE];
-    }
-
-#if defined(FTS_REG_ORIENTATION) || defined(FTS_REG_EDGE_FILTER_LEVEL)
-out:
-#endif
-    mutex_unlock(&ts_data->cmd_update_mutex);
-    pm_relax(ts_data->dev);
-}
-
-static int fts_set_cur_value(int mode, int value)
-{
-    struct fts_ts_data *ts_data = fts_data;
-    int (*touch_mode)[NOTHING_TOUCH_VALUE_TYPE_SIZE] = nothing_touch_interfaces.touch_mode;
-
-    if (!ts_data || mode < 0) {
-        FTS_ERROR("Error, fts_data is NULL or the parameter is incorrect");
-        return -EINVAL;
-    }
-    FTS_INFO("touch mode:%d, value:%d", mode, value);
-
-    if (mode >= Touch_Mode_NUM) {
-        FTS_ERROR("mode is error:%d", mode);
-        return -EINVAL;
-    }
-
-    if (mode == Touch_Doubletap_Mode && value >= 0) {
-        FTS_INFO("Mode:DoubleTap double_status = %d", value);
-        fts_update_gesture_state(ts_data, GESTURE_MODE_DOUBLETAP, value != 0);
-        return 0;
-    }
-
-    if (mode == Touch_Singletap_Gesture && value >= 0) {
-        FTS_INFO("Mode:SingleTap single_status = %d", value);
-        fts_update_gesture_state(ts_data, GESTURE_MODE_SINGLETAP, value != 0);
-        return 0;
-    }
-
-#ifdef FTS_TOUCHSCREEN_FOD
-    if (mode == Touch_Fod_Longpress_Gesture && value >= 0) {
-        FTS_INFO("Mode:FodLongpress fod_status = %d", value);
-        fts_update_fod_state(ts_data, value != 0 ? 1 : -1);
-        return 0;
-    }
-
-    if (mode == Touch_Fod_Enable) {
-        FTS_INFO("Mode:FodEnable fod_status = %d", value);
-        fts_update_fod_state(ts_data, value);
-        return 0;
-    }
-#endif
-
-    if (mode == Touch_Nonui_Mode) {
-        FTS_INFO("Mode:Nonui nonui_status = %d", value);
-        ts_data->nonui_status = value;
-        return 0;
-    }
-
-    if (mode == Touch_Expert_Mode) {
-        FTS_INFO("Enter Mode:Expert_Mode");
-        ts_data->is_expert_mode = true;
-    } else if (mode >= Touch_UP_THRESHOLD && mode <= Touch_Tap_Stability) {
-        ts_data->is_expert_mode = false;
-    }
-
-    if (mode > Touch_Panel_Orientation) {
-        FTS_ERROR("game mode:%d don't support", mode);
-        return -EINVAL;
-    }
-
-    touch_mode[mode][SET_CUR_VALUE] = value;
-    if (touch_mode[mode][SET_CUR_VALUE] > touch_mode[mode][GET_MAX_VALUE])
-        touch_mode[mode][SET_CUR_VALUE] = touch_mode[mode][GET_MAX_VALUE];
-    else if (touch_mode[mode][SET_CUR_VALUE] < touch_mode[mode][GET_MIN_VALUE])
-        touch_mode[mode][SET_CUR_VALUE] = touch_mode[mode][GET_MIN_VALUE];
-
-    fts_update_touchmode_data(ts_data);
     return 0;
 }
-
-static int fts_reset_mode(int mode)
-{
-    if (mode == Touch_Game_Mode) {
-        fts_restore_normal_mode();
-        fts_data->gamemode_enabled = false;
-        fts_data->is_expert_mode = false;
-    } else if (mode < Touch_Report_Rate) {
-        fts_restore_mode_value(mode, GET_DEF_VALUE);
-    } else {
-        FTS_ERROR("mode:%d don't support", mode);
-    }
-
-    FTS_INFO("mode:%d reset", mode);
-    fts_update_touchmode_data(fts_data);
-    return 0;
-}
-
-static int fts_get_mode_value(int mode, int value_type)
-{
-    int value = -1;
-
-    if (mode < Touch_Mode_NUM && mode >= 0) {
-        value = nothing_touch_interfaces.touch_mode[mode][value_type];
-        FTS_INFO("mode:%d, value_type:%d, value:%d", mode, value_type, value);
-    } else {
-        FTS_ERROR("mode:%d don't support", mode);
-    }
-
-    return value;
-}
-
-static int fts_get_mode_all(int mode, int *value)
-{
-    if (mode < Touch_Mode_NUM && mode >= 0) {
-        value[0] = nothing_touch_interfaces.touch_mode[mode][GET_CUR_VALUE];
-        value[1] = nothing_touch_interfaces.touch_mode[mode][GET_DEF_VALUE];
-        value[2] = nothing_touch_interfaces.touch_mode[mode][GET_MIN_VALUE];
-        value[3] = nothing_touch_interfaces.touch_mode[mode][GET_MAX_VALUE];
-    } else {
-        FTS_ERROR("mode:%d don't support", mode);
-        return -EINVAL;
-    }
-    FTS_INFO("mode:%d, value:%d:%d:%d:%d", mode, value[0], value[1],
-             value[2], value[3]);
-    return 0;
-}
-
-static void fts_game_mode_recovery(struct fts_ts_data *ts_data)
-{
-    int (*touch_mode)[NOTHING_TOUCH_VALUE_TYPE_SIZE] = nothing_touch_interfaces.touch_mode;
-
-    touch_mode[Touch_Game_Mode][GET_CUR_VALUE] =
-        touch_mode[Touch_Game_Mode][GET_DEF_VALUE];
-    touch_mode[Touch_Panel_Orientation][GET_CUR_VALUE] =
-        touch_mode[Touch_Panel_Orientation][GET_DEF_VALUE];
-    touch_mode[Touch_Edge_Filter][GET_CUR_VALUE] =
-        touch_mode[Touch_Edge_Filter][GET_DEF_VALUE];
-
-    fts_update_touchmode_data(ts_data);
-}
-
-static void fts_palm_mode_recovery(struct fts_ts_data *ts_data)
-{
-    int ret = 0;
-
-    ret = fts_palm_sensor_cmd(ts_data->palm_sensor_switch);
-    if (ret < 0)
-        FTS_ERROR("set palm sensor cmd failed: %d", ts_data->palm_sensor_switch);
-}
-
-static void fts_set_mode_range(int mode, int min, int max, int def)
-{
-    int *val = nothing_touch_interfaces.touch_mode[mode];
-
-    val[GET_MAX_VALUE] = max;
-    val[GET_MIN_VALUE] = min;
-    val[GET_DEF_VALUE] = def;
-    val[SET_CUR_VALUE] = def;
-    val[GET_CUR_VALUE] = def;
-}
-
-static void fts_init_touchmode_data(struct fts_ts_data *ts_data)
-{
-    struct fts_ts_platform_data *pdata = ts_data->pdata;
-
-    fts_set_mode_range(Touch_Game_Mode, 0, 1, 0);
-    fts_set_mode_range(Touch_Active_MODE, 0, 1, 0);
-    fts_set_mode_range(Touch_UP_THRESHOLD, 1, 5, pdata->touch_def_array[0]);
-    fts_set_mode_range(Touch_Tolerance, 1, 5, pdata->touch_def_array[1]);
-    fts_set_mode_range(Touch_Aim_Sensitivity, 1, 5, pdata->touch_def_array[2]);
-    fts_set_mode_range(Touch_Tap_Stability, 1, 5, pdata->touch_def_array[3]);
-    fts_set_mode_range(Touch_Panel_Orientation, 0, 3, 0);
-    fts_set_mode_range(Touch_Expert_Mode, 1, 3, 1);
-    fts_set_mode_range(Touch_Edge_Filter, 0, 3, 2);
-
-    FTS_INFO("touchfeature value init done");
-}
-
-static int fts_read_palm_data(void)
-{
-#ifdef FTS_PALM_DATA
-    int ret = 0;
-    u8 reg_value;
-
-    if (fts_data == NULL)
-        return -EINVAL;
-
-    ret = fts_read_reg(FTS_PALM_DATA, &reg_value);
-    if (ret < 0) {
-        FTS_ERROR("read palm data error");
-        return -EINVAL;
-    }
-    if (reg_value == 0x01)
-        update_palm_sensor_value(1);
-    else if (reg_value == 0x00)
-        update_palm_sensor_value(0);
-    if (reg_value == 0x00 || reg_value == 0x01)
-        FTS_INFO("update palm data:0x%02X", reg_value);
 #endif
-    return 0;
+#elif defined(CONFIG_HAS_EARLYSUSPEND)
+static void fts_ts_early_suspend(struct early_suspend *handler)
+{
+    struct fts_ts_data *ts_data = container_of(handler, struct fts_ts_data,
+                                  early_suspend);
+
+    cancel_work_sync(&fts_data->resume_work);
+    fts_ts_suspend(ts_data->dev);
 }
 
-static int fts_palm_sensor_cmd(int value)
+static void fts_ts_late_resume(struct early_suspend *handler)
 {
-    int ret = 0;
+    struct fts_ts_data *ts_data = container_of(handler, struct fts_ts_data,
+                                  early_suspend);
 
-#ifdef FTS_PALM_EN
-    ret = fts_write_reg(FTS_PALM_EN, value ? FTS_PALM_ON : FTS_PALM_OFF);
-    if (ret < 0)
-        FTS_ERROR("Set palm sensor switch failed!");
-    else
-        FTS_INFO("Set palm sensor switch: %d", value);
-#endif
-    return ret;
-}
-
-static int fts_palm_sensor_write(int value)
-{
-    int ret = 0;
-
-    if (fts_data == NULL)
-        return -EINVAL;
-
-    fts_data->palm_sensor_switch = value;
-
-    if (fts_data->suspended)
-        return 0;
-
-    ret = fts_palm_sensor_cmd(value);
-    if (ret < 0)
-        FTS_ERROR("set palm sensor cmd failed: %d", value);
-    return ret;
-}
-
-static void fts_init_nothing_touchfeature(struct fts_ts_data *ts_data)
-{
-    mutex_init(&ts_data->cmd_update_mutex);
-    memset(&nothing_touch_interfaces, 0x00, sizeof(struct nothing_touch_interface));
-    nothing_touch_interfaces.getModeValue = fts_get_mode_value;
-    nothing_touch_interfaces.setModeValue = fts_set_cur_value;
-    nothing_touch_interfaces.resetMode = fts_reset_mode;
-    nothing_touch_interfaces.getModeAll = fts_get_mode_all;
-    nothing_touch_interfaces.palm_sensor_write = fts_palm_sensor_write;
-    fts_init_touchmode_data(ts_data);
-    nothingtouch_register_modedata(0, &nothing_touch_interfaces);
+    queue_work(fts_data->ts_workqueue, &fts_data->resume_work);
 }
 #endif
 
@@ -2335,13 +2209,17 @@ static int fts_ts_probe_entry(struct fts_ts_data *ts_data)
         if (ret)
             FTS_ERROR("device-tree parse fail");
 
-#ifdef CONFIG_DRM_PANEL
+#if defined(CONFIG_DRM)
+#if defined(CONFIG_DRM_PANEL)
         ret = drm_check_dt(ts_data->dev->of_node);
         if (ret) {
-            FTS_ERROR("Failed to parse active panel");
-            kfree_safe(ts_data->pdata);
-            return (ret == -EPROBE_DEFER) ? ret : -ENODEV;
+            if (drm_check_count++ < DRM_CHK_MAX_COUNTS) {
+                FTS_INFO("parse drm-panel fail, count: %d", drm_check_count);
+                return -EPROBE_DEFER;
+            }
+            FTS_ERROR("parse drm-panel fail, do not retry again");
         }
+#endif
 #endif
     } else {
         if (ts_data->dev->platform_data) {
@@ -2361,10 +2239,6 @@ static int fts_ts_probe_entry(struct fts_ts_data *ts_data)
     mutex_init(&ts_data->report_mutex);
     mutex_init(&ts_data->bus_lock);
     init_waitqueue_head(&ts_data->ts_waitqueue);
-#ifdef FTS_TOUCHSCREEN_FOD
-    ts_data->fod_status = -1;
-    ts_data->old_point_id = 0xff;
-#endif
 
     /* Init communication interface */
     ret = fts_bus_init(ts_data);
@@ -2446,10 +2320,6 @@ static int fts_ts_probe_entry(struct fts_ts_data *ts_data)
         FTS_ERROR("init esd check fail");
     }
 
-#ifdef FTS_NOTHING_TOUCHFEATURE
-    fts_init_nothing_touchfeature(ts_data);
-#endif
-
     ret = fts_irq_registration(ts_data);
     if (ret) {
         FTS_ERROR("request irq failed");
@@ -2461,10 +2331,21 @@ static int fts_ts_probe_entry(struct fts_ts_data *ts_data)
         FTS_ERROR("init fw upgrade fail");
     }
 
+#ifdef FTS_NOTHING_TOUCHFEATURE
+    /* charger notifier */
+    ts_data->charger_status = -1;
+    INIT_WORK(&ts_data->power_supply_work, fts_power_supply_work);
+    ts_data->power_supply_notifier.notifier_call = fts_power_supply_callback;
+    ret = power_supply_reg_notifier(&ts_data->power_supply_notifier);
+    if (ret)
+        FTS_ERROR("register charger notifier failed, ret=%d", ret);
+
+    /* register with the Nothing touch board */
+    fts_init_nothing_touchfeature(ts_data);
+#endif
+
     if (ts_data->ts_workqueue) {
         INIT_WORK(&ts_data->resume_work, fts_resume_work);
-        INIT_WORK(&ts_data->suspend_work, fts_suspend_work);
-        INIT_WORK(&ts_data->power_supply_work, fts_power_supply_work);
     }
 
 #if defined(CONFIG_PM) && FTS_PATCH_COMERR_PM
@@ -2472,21 +2353,31 @@ static int fts_ts_probe_entry(struct fts_ts_data *ts_data)
     ts_data->pm_suspend = false;
 #endif
 
-    ts_data->charger_status = -1;
-    ts_data->power_supply_notifier.notifier_call = fts_power_supply_callback;
-    ret = power_supply_reg_notifier(&ts_data->power_supply_notifier);
-    if (ret)
-        FTS_ERROR("Failed to register power supply notifier, ret=%d", ret);
-    schedule_work(&ts_data->power_supply_work);
-
-#ifdef CONFIG_DRM_PANEL
-    ts_data->drm_notifier.notifier_call = drm_notifier_callback;
-    if (active_panel) {
-        ret = drm_panel_notifier_register(active_panel,
-                                          &ts_data->drm_notifier);
-        if (ret)
-            FTS_ERROR("Failed to register DRM panel notifier, ret=%d", ret);
+#if defined(CONFIG_FB)
+    ts_data->fb_notif.notifier_call = fb_notifier_callback;
+    ret = fb_register_client(&ts_data->fb_notif);
+    if (ret) {
+        FTS_ERROR("[FB]Unable to register fb_notifier: %d", ret);
     }
+#elif defined(CONFIG_DRM)
+    ts_data->fb_notif.notifier_call = drm_notifier_callback;
+#if defined(CONFIG_DRM_PANEL)
+    if (active_panel) {
+        ret = drm_panel_notifier_register(active_panel, &ts_data->fb_notif);
+        if (ret)
+            FTS_ERROR("[DRM]drm_panel_notifier_register fail: %d\n", ret);
+    }
+#else
+    ret = msm_drm_register_client(&ts_data->fb_notif);
+    if (ret) {
+        FTS_ERROR("[DRM]Unable to register fb_notifier: %d\n", ret);
+    }
+#endif
+#elif defined(CONFIG_HAS_EARLYSUSPEND)
+    ts_data->early_suspend.level = EARLY_SUSPEND_LEVEL_BLANK_SCREEN + FTS_SUSPEND_LEVEL;
+    ts_data->early_suspend.suspend = fts_ts_early_suspend;
+    ts_data->early_suspend.resume = fts_ts_late_resume;
+    register_early_suspend(&ts_data->early_suspend);
 #endif
 
     FTS_FUNC_EXIT();
@@ -2524,15 +2415,7 @@ static int fts_ts_remove_entry(struct fts_ts_data *ts_data)
 {
     FTS_FUNC_ENTER();
 
-#ifdef CONFIG_DRM_PANEL
-    if (active_panel)
-        drm_panel_notifier_unregister(active_panel, &ts_data->drm_notifier);
-#endif
-    power_supply_unreg_notifier(&ts_data->power_supply_notifier);
-
     cancel_work_sync(&fts_data->resume_work);
-    cancel_work_sync(&fts_data->suspend_work);
-    cancel_work_sync(&fts_data->power_supply_work);
     fts_point_report_check_exit(ts_data);
     fts_release_apk_debug_channel(ts_data);
     fts_remove_sysfs(ts_data);
@@ -2548,6 +2431,11 @@ static int fts_ts_remove_entry(struct fts_ts_data *ts_data)
 
     fts_gesture_exit(ts_data);
 
+#ifdef FTS_NOTHING_TOUCHFEATURE
+    power_supply_unreg_notifier(&ts_data->power_supply_notifier);
+    cancel_work_sync(&ts_data->power_supply_work);
+#endif
+
     free_irq(ts_data->irq, ts_data);
 
     fts_bus_exit(ts_data);
@@ -2559,6 +2447,21 @@ static int fts_ts_remove_entry(struct fts_ts_data *ts_data)
 
     if (ts_data->ts_workqueue)
         destroy_workqueue(ts_data->ts_workqueue);
+
+#if defined(CONFIG_FB)
+    if (fb_unregister_client(&ts_data->fb_notif))
+        FTS_ERROR("[FB]Error occurred while unregistering fb_notifier.");
+#elif defined(CONFIG_DRM)
+#if defined(CONFIG_DRM_PANEL)
+    if (active_panel)
+        drm_panel_notifier_unregister(active_panel, &ts_data->fb_notif);
+#else
+    if (msm_drm_unregister_client(&ts_data->fb_notif))
+        FTS_ERROR("[DRM]Error occurred while unregistering fb_notifier.\n");
+#endif
+#elif defined(CONFIG_HAS_EARLYSUSPEND)
+    unregister_early_suspend(&ts_data->early_suspend);
+#endif
 
     if (gpio_is_valid(ts_data->pdata->reset_gpio))
         gpio_free(ts_data->pdata->reset_gpio);
@@ -2604,7 +2507,7 @@ static int fts_ts_suspend(struct device *dev)
 
     if (ts_data->gesture_cmd_delay) {
         ts_data->gesture_support = ts_data->gesture_status != 0 ? ENABLE : DISABLE;
-        FTS_INFO("suspended gesture state:0x%02X", ts_data->gesture_status);
+        FTS_INFO("delayed gesture state:0x%02X", ts_data->gesture_status);
         ts_data->gesture_cmd_delay = false;
     }
 #endif
@@ -2632,9 +2535,6 @@ static int fts_ts_suspend(struct device *dev)
 
     fts_release_all_finger();
     ts_data->suspended = true;
-#ifdef FTS_NOTHING_TOUCHFEATURE
-    nothing_touch_set_suspend_state(NOTHING_TOUCH_SUSPEND);
-#endif
     FTS_FUNC_EXIT();
     return 0;
 }
@@ -2642,7 +2542,15 @@ static int fts_ts_suspend(struct device *dev)
 static int fts_ts_resume(struct device *dev)
 {
     struct fts_ts_data *ts_data = fts_data;
+    struct input_dev *input_dev = ts_data->input_dev;
 
+    FTS_INFO("down flag = %d,blank flag = %d", ts_data->fod_info.fp_down_report, ts_data->blank_up);
+    if((ts_data->fod_info.fp_down_report) && (ts_data->blank_up)){
+        ts_data->fod_info.fp_down_report = 0;
+        FTS_DEBUG("Gesture Code up supplement=%d", ts_data->fod_gesture_id);
+        input_report_key(input_dev, ts_data->fod_gesture_id, 0);
+        input_sync(input_dev);
+    }
     FTS_FUNC_ENTER();
     if (!ts_data->suspended) {
         FTS_DEBUG("Already in awake state");
@@ -2650,14 +2558,7 @@ static int fts_ts_resume(struct device *dev)
     }
 
     ts_data->suspended = false;
-#ifdef FTS_TOUCHSCREEN_FOD
-    FTS_INFO("finger_in_fod:%d fod_finger_skip:%d", ts_data->finger_in_fod,
-             ts_data->fod_finger_skip);
-    if (!ts_data->finger_in_fod && !ts_data->fod_finger_skip)
-        fts_release_all_finger();
-#else
     fts_release_all_finger();
-#endif
 
     if (!ts_data->ic_info.is_incell) {
 #if FTS_POWER_SOURCE_CUST_EN
@@ -2672,24 +2573,19 @@ static int fts_ts_resume(struct device *dev)
     fts_esdcheck_resume(ts_data);
 
 #ifdef FTS_NOTHING_TOUCHFEATURE
-    if (ts_data->palm_sensor_switch) {
+    if (ts_data->palm_sensor_switch)
         fts_palm_sensor_cmd(1);
-        FTS_INFO("palm sensor OFF, switch to ON");
-    }
-#endif
 
-    /* restore charger mode */
-    if (ts_data->charger_status >= 0)
-        fts_write_reg(FTS_REG_CHARGER_MODE_EN, ts_data->charger_status);
+    if (ts_data->charger_status > 0)
+        fts_write_reg(FTS_REG_CHARGER_MODE_EN, true);
+#endif
 
     if (ts_data->gesture_support) {
         fts_gesture_resume(ts_data);
     }
 
-#ifdef FTS_NOTHING_TOUCHFEATURE
-    nothing_touch_set_suspend_state(NOTHING_TOUCH_RESUME);
-#endif
     FTS_FUNC_EXIT();
+    ts_data->blank_up = 0;
     return 0;
 }
 

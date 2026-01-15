@@ -33,12 +33,6 @@
 * 1.Included header files
 *****************************************************************************/
 #include "focaltech_core.h"
-#ifdef FTS_NOTHING_TOUCHFEATURE
-#include "../../../techpack/touch/nothing/nothing_touch.h"
-#endif
-#ifdef FTS_NOTHING_TOUCHFEATURE
-#include "../../../techpack/touch/nothing/nothing_touch.h"
-#endif
 
 /******************************************************************************
 * Private constant and macro definitions using #define
@@ -57,13 +51,13 @@
 #define KEY_GESTURE_V                           KEY_V
 #define KEY_GESTURE_C                           KEY_C
 #define KEY_GESTURE_Z                           KEY_Z
+#define KEY_GESTURE_FINGER                      KEY_FINGER
 
 #define GESTURE_LEFT                            0x20
 #define GESTURE_RIGHT                           0x21
 #define GESTURE_UP                              0x22
 #define GESTURE_DOWN                            0x23
 #define GESTURE_DOUBLECLICK                     0x24
-#define GESTURE_SINGLETAP                       0x25
 #define GESTURE_O                               0x30
 #define GESTURE_W                               0x31
 #define GESTURE_M                               0x32
@@ -73,6 +67,7 @@
 #define GESTURE_V                               0x54
 #define GESTURE_Z                               0x41
 #define GESTURE_C                               0x34
+#define GESTURE_FINGER                          0x26
 
 /*****************************************************************************
 * Private enumerations, structures and unions using typedef
@@ -210,6 +205,40 @@ static ssize_t fts_gesture_bm_store(
     return count;
 }
 
+static ssize_t fts_gesture_fod_pressed_show(
+    struct device *dev, struct device_attribute *attr, char *buf)
+{
+    int fp_x = 0;
+    int fp_y = 0;
+    int fp_down = 0;
+    struct fts_ts_data *ts_data = dev_get_drvdata(dev);
+
+    mutex_lock(&ts_data->input_dev->mutex);
+    fp_down = ts_data->fod_info.fp_down;
+    if (fp_down) {
+        fp_x = ts_data->fod_info.fp_x;
+        fp_y = ts_data->fod_info.fp_y;
+    }
+    mutex_unlock(&ts_data->input_dev->mutex);
+
+    return sprintf(buf, "%d,%d,%d\n", fp_x, fp_y, fp_down);
+}
+
+static ssize_t fts_gesture_single_tap_pressed_show(
+    struct device *dev, struct device_attribute *attr, char *buf)
+{
+    int single_tap_pressed = 0;
+    struct fts_ts_data *ts_data = dev_get_drvdata(dev);
+
+    mutex_lock(&ts_data->input_dev->mutex);
+    if (ts_data->gesture_support) {
+        single_tap_pressed = ts_data->single_tap_pressed;
+    }
+    mutex_unlock(&ts_data->input_dev->mutex);
+
+    return snprintf(buf, PAGE_SIZE, "%u\n", single_tap_pressed);
+}
+
 /* sysfs gesture node
  *   read example: cat  fts_gesture_mode       ---read gesture mode
  *   write example:echo 1 > fts_gesture_mode   --- write gesture mode to 1
@@ -226,10 +255,18 @@ static DEVICE_ATTR(fts_gesture_buf, S_IRUGO | S_IWUSR,
 static DEVICE_ATTR(fts_gesture_bm, S_IRUGO | S_IWUSR,
                    fts_gesture_bm_show, fts_gesture_bm_store);
 
+static DEVICE_ATTR(fts_gesture_fod_pressed, S_IRUGO,
+                   fts_gesture_fod_pressed_show, NULL);
+
+static DEVICE_ATTR(fts_gesture_single_tap_pressed, S_IRUGO,
+                   fts_gesture_single_tap_pressed_show, NULL);
+
 static struct attribute *fts_gesture_mode_attrs[] = {
     &dev_attr_fts_gesture_mode.attr,
     &dev_attr_fts_gesture_buf.attr,
     &dev_attr_fts_gesture_bm.attr,
+    &dev_attr_fts_gesture_fod_pressed.attr,
+    &dev_attr_fts_gesture_single_tap_pressed.attr,
     NULL,
 };
 
@@ -251,7 +288,34 @@ static int fts_create_gesture_sysfs(struct device *dev)
     return 0;
 }
 
-static void fts_gesture_report(struct input_dev *input_dev, int gesture_id)
+static void fts_read_fod_info(struct fts_ts_data *ts_data)
+{
+    int ret = 0;
+    u8 cmd = FTS_REG_FOD_INFO;
+    u8 val[FTS_REG_FOD_INFO_LEN] = { 0 };
+
+    ret = fts_read(&cmd, 1, val, FTS_REG_FOD_INFO_LEN);
+    if (ret < 0) {
+        FTS_DEBUG("%s:read FOD info fail", __func__);
+        return ;
+    }
+
+    FTS_DEBUG("%s:FOD info buffer:%x %x %x %x %x %x %x %x %x", __func__, val[0],
+        val[1], val[2], val[3], val[4], val[5], val[6], val[7], val[8]);
+    ts_data->fod_info.fp_id = val[0];
+    ts_data->fod_info.event_type = val[1];
+    if (val[8] == 0) {
+        ts_data->fod_info.fp_down = 1;
+    } else if (val[8] == 1) {
+        ts_data->fod_info.fp_down = 0;
+    }
+
+    ts_data->fod_info.fp_area_rate = val[2];
+    ts_data->fod_info.fp_x = (val[4] << 8) + val[5];
+    ts_data->fod_info.fp_y = (val[6] << 8) + val[7];
+}
+
+static void fts_gesture_report(struct fts_ts_data *ts_data,struct input_dev *input_dev, int gesture_id)
 {
     int gesture;
 
@@ -270,10 +334,7 @@ static void fts_gesture_report(struct input_dev *input_dev, int gesture_id)
         gesture = KEY_GESTURE_DOWN;
         break;
     case GESTURE_DOUBLECLICK:
-        gesture = KEY_WAKEUP;
-        break;
-    case GESTURE_SINGLETAP:
-        gesture = KEY_GOTO;
+        gesture = KEY_GESTURE_U;
         break;
     case GESTURE_O:
         gesture = KEY_GESTURE_O;
@@ -299,26 +360,42 @@ static void fts_gesture_report(struct input_dev *input_dev, int gesture_id)
     case GESTURE_Z:
         gesture = KEY_GESTURE_Z;
         break;
-    case GESTURE_C:
+    case  GESTURE_C:
         gesture = KEY_GESTURE_C;
+        break;
+    case  GESTURE_FINGER:
+        gesture = KEY_GESTURE_FINGER;
         break;
     default:
         gesture = -1;
         break;
     }
     /* report event key */
-    if (gesture != -1) {
+    if(gesture_id == 0x26) {
+        fts_read_fod_info(ts_data);
+        if( (ts_data->fod_info.fp_down) &&(!ts_data->fod_info.fp_down_report)) {
+            ts_data->fod_info.fp_down_report = 1;
+            FTS_DEBUG("Gesture Code down=%d", gesture);
+            ts_data->fod_gesture_id = gesture;
+            sysfs_notify(&ts_data->dev->kobj, NULL, "fts_gesture_fod_pressed");
+            input_report_key(input_dev, gesture, 1);
+            input_sync(input_dev);
+        } else if ((!ts_data->fod_info.fp_down)&&(ts_data->fod_info.fp_down_report)) {
+            ts_data->fod_info.fp_down_report = 0;
+            FTS_DEBUG("Gesture Code up=%d", gesture);
+            sysfs_notify(&ts_data->dev->kobj, NULL, "fts_gesture_fod_pressed");
+            input_report_key(input_dev, gesture, 0);
+            input_sync(input_dev);
+        }
+    } else if (gesture_id == 0x25) {
+        ts_data->single_tap_pressed = 1;
+        sysfs_notify(&ts_data->dev->kobj, NULL, "fts_gesture_single_tap_pressed");
+    } else if (gesture != -1) {
         FTS_DEBUG("Gesture Code=%d", gesture);
         input_report_key(input_dev, gesture, 1);
         input_sync(input_dev);
         input_report_key(input_dev, gesture, 0);
         input_sync(input_dev);
-#ifdef FTS_NOTHING_TOUCHFEATURE
-        if (gesture_id == GESTURE_DOUBLECLICK)
-            notify_gesture_double_tap();
-        else if (gesture_id == GESTURE_SINGLETAP)
-            notify_gesture_single_tap();
-#endif
     }
 }
 
@@ -366,22 +443,24 @@ int fts_gesture_readdata(struct fts_ts_data *ts_data, u8 *touch_buf)
     memset(gesture->coordinate_y, 0, FTS_GESTURE_POINTS_MAX * sizeof(u16));
     gesture->gesture_id = buf[2];
     gesture->point_num = buf[3];
-    if (gesture->gesture_id == GESTURE_DOUBLECLICK &&
-        !(ts_data->gesture_status & (1 << GESTURE_MODE_DOUBLETAP))) {
-        FTS_INFO("double click is not enabled!");
-        return 1;
-    }
-    if (gesture->gesture_id == GESTURE_SINGLETAP &&
-        !(ts_data->gesture_status & (1 << GESTURE_MODE_SINGLETAP))) {
-        if (FTS_FOD_ENABLED(ts_data) && ts_data->nonui_status == 0) {
-            FTS_INFO("FOD on support single tap");
-        } else {
-            FTS_INFO("single tap is not enabled!");
-            return 1;
-        }
-    }
     FTS_DEBUG("gesture_id=%d, point_num=%d",
               gesture->gesture_id, gesture->point_num);
+
+#ifdef FTS_NOTHING_TOUCHFEATURE
+    /* double tap: only report when enabled in gesture state */
+    if (gesture->gesture_id == GESTURE_DOUBLECLICK &&
+        !(ts_data->gesture_status & 0x01)) {
+        FTS_INFO("double tap is not enabled!");
+        return 1;
+    }
+
+    /* single tap (AOD): only report when enabled in gesture state */
+    if (gesture->gesture_id == 0x25 &&
+        !(ts_data->gesture_status & 0x02)) {
+        FTS_INFO("single tap is not enabled!");
+        return 1;
+    }
+#endif
 
     /* save point data,max:6 */
     for (i = 0; i < FTS_GESTURE_POINTS_MAX; i++) {
@@ -396,7 +475,7 @@ int fts_gesture_readdata(struct fts_ts_data *ts_data, u8 *touch_buf)
     ts_data->ybuf = gesture->coordinate_y[0];
 
     /* report gesture to OS */
-    fts_gesture_report(input_dev, gesture->gesture_id);
+    fts_gesture_report(ts_data,input_dev, gesture->gesture_id);
     return 0;
 }
 
@@ -404,7 +483,11 @@ void fts_gesture_recovery(struct fts_ts_data *ts_data)
 {
     if (ts_data->gesture_support && ts_data->suspended) {
         FTS_DEBUG("gesture recovery...");
+#ifdef FTS_NOTHING_TOUCHFEATURE
+        fts_write_reg(FTS_GESTURE_CTRL, ts_data->gesture_cmd ? ts_data->gesture_cmd : 0xFF);
+#else
         fts_write_reg(0xD1, 0xFF);
+#endif
         fts_write_reg(0xD2, 0xFF);
         fts_write_reg(0xD5, 0xFF);
         fts_write_reg(0xD6, 0xFF);
@@ -412,58 +495,11 @@ void fts_gesture_recovery(struct fts_ts_data *ts_data)
         fts_write_reg(0xD8, 0xFF);
         fts_write_reg(FTS_REG_GESTURE_EN, ENABLE);
     }
-#ifdef FTS_TOUCHSCREEN_FOD
-    fts_fod_recovery(ts_data);
-#endif
-}
-
-void fts_fod_recovery(struct fts_ts_data *ts_data)
-{
-    FTS_FUNC_ENTER();
-    if (FTS_FOD_ENABLED(ts_data))
-        fts_fod_reg_write(FTS_REG_GESTURE_FOD_ON, true);
-    FTS_FUNC_EXIT();
-}
-
-int fts_fod_reg_write(u8 mask, bool enable)
-{
-    int i = 0;
-    u8 state = 0;
-    u8 reg_value = 0;
-    u8 reg_value_last_time = 0;
-
-    for (i = 0; i < 5; i++) {
-        fts_read_reg(FTS_REG_GESTURE_SUPPORT, &reg_value);
-        reg_value_last_time = reg_value;
-        if (enable)
-            reg_value |= mask;
-        else
-            reg_value &= ~mask;
-        /* skip the write if the register already holds the target value */
-        if (reg_value == reg_value_last_time) {
-            FTS_DEBUG("reg 0xCF do not need to be modified, reg_value = %02X",
-                      reg_value);
-            return 0;
-        }
-        fts_write_reg(FTS_REG_GESTURE_SUPPORT, reg_value);
-        msleep(1);
-        fts_read_reg(FTS_REG_GESTURE_SUPPORT, &state);
-        if (state == reg_value)
-            break;
-    }
-
-    if (i >= 5) {
-        FTS_ERROR("[GESTURE]Write fod reg failed!");
-        return -EIO;
-    }
-    FTS_DEBUG("[GESTURE]Write fod reg success!");
-    return 0;
 }
 
 int fts_gesture_suspend(struct fts_ts_data *ts_data)
 {
     int i = 0;
-    int ret = 0;
     u8 state = 0xFF;
 
     FTS_FUNC_ENTER();
@@ -472,25 +508,23 @@ int fts_gesture_suspend(struct fts_ts_data *ts_data)
     }
 
     for (i = 0; i < 5; i++) {
+#ifdef FTS_NOTHING_TOUCHFEATURE
+        fts_write_reg(FTS_GESTURE_CTRL, ts_data->gesture_cmd ? ts_data->gesture_cmd : 0xFF);
+#else
         fts_write_reg(0xD1, 0xFF);
+#endif
         fts_write_reg(0xD2, 0xFF);
         fts_write_reg(0xD5, 0xFF);
         fts_write_reg(0xD6, 0xFF);
         fts_write_reg(0xD7, 0xFF);
         fts_write_reg(0xD8, 0xFF);
         fts_write_reg(FTS_REG_GESTURE_EN, ENABLE);
+        fts_write_reg(FACTORY_REG_OPEN_ADDR, FACTORY_REG_OPEN_ADDR_FOD);
         msleep(1);
         fts_read_reg(FTS_REG_GESTURE_EN, &state);
         if (state == ENABLE)
             break;
     }
-#ifdef FTS_TOUCHSCREEN_FOD
-    ret = fts_fod_reg_write(FTS_REG_GESTURE_FOD_ON, FTS_FOD_ENABLED(ts_data));
-    if (ret) {
-        FTS_ERROR("[GESTURE]Enter into gesture(suspend) failed!");
-        return -EIO;
-    }
-#endif
 
     if (i >= 5)
         FTS_ERROR("make IC enter into gesture(suspend) fail,state:%x", state);
@@ -548,8 +582,7 @@ int fts_gesture_init(struct fts_ts_data *ts_data)
     input_set_capability(input_dev, EV_KEY, KEY_GESTURE_V);
     input_set_capability(input_dev, EV_KEY, KEY_GESTURE_Z);
     input_set_capability(input_dev, EV_KEY, KEY_GESTURE_C);
-    input_set_capability(input_dev, EV_KEY, KEY_WAKEUP);
-    input_set_capability(input_dev, EV_KEY, KEY_GOTO);
+    input_set_capability(input_dev, EV_KEY, KEY_GESTURE_FINGER);
 
     __set_bit(KEY_GESTURE_RIGHT, input_dev->keybit);
     __set_bit(KEY_GESTURE_LEFT, input_dev->keybit);
@@ -565,13 +598,13 @@ int fts_gesture_init(struct fts_ts_data *ts_data)
     __set_bit(KEY_GESTURE_V, input_dev->keybit);
     __set_bit(KEY_GESTURE_C, input_dev->keybit);
     __set_bit(KEY_GESTURE_Z, input_dev->keybit);
+    __set_bit(KEY_GESTURE_FINGER, input_dev->keybit);
 
     fts_create_gesture_sysfs(ts_data->dev);
 
     memset(&fts_gesture_data, 0, sizeof(struct fts_gesture_st));
     ts_data->gesture_bmode = GESTURE_BM_REG;
-    ts_data->gesture_status = 0;
-    ts_data->gesture_support = DISABLE;
+    ts_data->gesture_support = FTS_GESTURE_EN;
 
     if ((ts_data->ic_info.ids.type <= 0x25)
         || (ts_data->ic_info.ids.type == 0x87)

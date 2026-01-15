@@ -15,6 +15,7 @@
 
 #define FSA4480_I2C_NAME	"fsa4480-driver"
 
+#define FSA4480_DEVICE_ID       0x00
 #define FSA4480_SWITCH_SETTINGS 0x04
 #define FSA4480_SWITCH_CONTROL  0x05
 #define FSA4480_SWITCH_STATUS   0X06
@@ -51,6 +52,38 @@ struct fsa4480_reg_val {
 	u16 reg;
 	u8 val;
 };
+
+#ifdef CONFIG_NOTHING
+static unsigned int device_id;
+static bool dump_enable = true;
+
+bool is_dio4480(void)
+{
+	return device_id == 241;
+}
+EXPORT_SYMBOL(is_dio4480);
+
+bool is_was4780(void)
+{
+	return device_id == 17;
+}
+EXPORT_SYMBOL(is_was4780);
+
+static void fsa_dump_reg(struct fsa4480_priv *fsa_priv)
+{
+	unsigned int value = 0;
+	unsigned int reg;
+
+	if (!dump_enable)
+		return;
+
+	for (reg = FSA4480_DEVICE_ID; reg < FSA4480_RESET; reg++) {
+		regmap_read(fsa_priv->regmap, reg, &value);
+		dev_info(fsa_priv->dev, "%s: reg[0x%02x]=0x%02x\n",
+			 __func__, reg, value);
+	}
+}
+#endif /* CONFIG_NOTHING */
 
 static const struct regmap_config fsa4480_regmap_config = {
 	.reg_bits = 8,
@@ -94,6 +127,10 @@ static void fsa4480_usbc_update_settings(struct fsa4480_priv *fsa_priv,
 	/* FSA4480 chip hardware requirement */
 	usleep_range(50, 55);
 	regmap_write(fsa_priv->regmap, FSA4480_SWITCH_SETTINGS, switch_enable);
+#ifdef CONFIG_NOTHING
+	if (is_was4780())
+		usleep_range(200, 205);
+#endif
 }
 
 static int fsa4480_usbc_event_changed_psupply(struct fsa4480_priv *fsa_priv,
@@ -232,6 +269,10 @@ static int fsa4480_usbc_analog_setup_switches_ucsi(
 	int rc = 0;
 	int mode;
 	int value = 0;
+#ifdef CONFIG_NOTHING
+	int i = 0;
+	int ctl_value = 0;
+#endif
 	struct device *dev;
 
 	if (!fsa_priv)
@@ -246,12 +287,61 @@ static int fsa4480_usbc_analog_setup_switches_ucsi(
 
 	dev_dbg(dev, "%s: setting GPIOs active = %d\n",
 		__func__, mode != TYPEC_ACCESSORY_NONE);
+#ifdef CONFIG_NOTHING
+	if (!is_was4780()) {
+		if (is_dio4480())
+			dev_info(fsa_priv->dev, "%s: dio4480 reset\n", __func__);
+		regmap_write(fsa_priv->regmap, FSA4480_RESET, 0x01);
+		msleep(1);
+	}
+#else
 	regmap_write(fsa_priv->regmap, FSA4480_RESET, 0x01);
 	msleep(1);
+#endif
 
 	switch (mode) {
 	/* add all modes FSA should notify for in here */
 	case TYPEC_ACCESSORY_AUDIO:
+#ifdef CONFIG_NOTHING
+		if (is_dio4480()) {
+			dev_info(fsa_priv->dev, "%s: headset plug in on dio4480\n", __func__);
+			regmap_write(fsa_priv->regmap, FSA4480_SLOW_L, 0x4f);
+			regmap_write(fsa_priv->regmap, FSA4480_SLOW_R, 0x4f);
+			regmap_write(fsa_priv->regmap, FSA4480_SLOW_MIC, 0x4f);
+			regmap_write(fsa_priv->regmap, FSA4480_SLOW_SENSE, 0x4f);
+			regmap_write(fsa_priv->regmap, FSA4480_SLOW_GND, 0x4f);
+			regmap_write(fsa_priv->regmap, FSA4480_FUNCTION_ENABLE, 0x09);
+			msleep(1000);
+			regmap_read(fsa_priv->regmap, FSA4480_JACK_FLAG, &value);
+			dev_info(fsa_priv->dev, "%s: reg[0x18]=0x%02x\n", __func__, value);
+			msleep(1);
+		} else if (is_was4780()) {
+			dev_info(fsa_priv->dev, "%s: headset plug in on was4780\n", __func__);
+			fsa4480_usbc_update_settings(fsa_priv, 0x00, 0x9F);
+			regmap_write(fsa_priv->regmap, FSA4480_FUNCTION_ENABLE, 0x0D);
+			for (i = 0; i < 10; i++) {
+				regmap_read(fsa_priv->regmap, FSA4480_JACK_FLAG, &value);
+				if ((value & 0x04) == 0x04) {
+					dev_info(fsa_priv->dev, "%s: headset detected, reg[0x18]=0x%02x\n",
+							__func__, value);
+					regmap_read(fsa_priv->regmap, FSA4480_SWITCH_CONTROL, &value);
+					ctl_value = (value & 0xE7);
+					regmap_write(fsa_priv->regmap, FSA4480_SWITCH_CONTROL, ctl_value);
+					dev_info(fsa_priv->dev, "%s: read reg[0x05]=0x%02x, set reg[0x05]=0x%02x\n",
+							__func__, value, ctl_value);
+					break;
+				}
+				dev_info(fsa_priv->dev, "%s: headset not detected, reg[0x18]=0x%02x, detecting\n",
+						__func__, value);
+				msleep(2);
+			}
+		} else {
+			dev_info(fsa_priv->dev, "%s: headset plug in on fsa4480\n", __func__);
+			fsa4480_usbc_update_settings(fsa_priv, 0x00, 0x9F);
+			regmap_write(fsa_priv->regmap, FSA4480_FUNCTION_ENABLE, 0x01);
+		}
+
+#else
 		/* activate switches */
 		regmap_read(fsa_priv->regmap, 0x00, &value);
 		dev_dbg(fsa_priv->dev, "%s: reg[0x00]=0x%x\n",__func__, value);
@@ -300,9 +390,14 @@ static int fsa4480_usbc_analog_setup_switches_ucsi(
 			dev_dbg(fsa_priv->dev, "%s: reg[0x7]=0x%x\n",__func__, value);
 		}
 
+#endif /* CONFIG_NOTHING */
 		/* notify call chain on event */
 		blocking_notifier_call_chain(&fsa_priv->fsa4480_notifier,
 					     mode, NULL);
+#ifdef CONFIG_NOTHING
+		msleep(100);
+		fsa_dump_reg(fsa_priv);
+#endif
 		break;
 	case TYPEC_ACCESSORY_NONE:
 		/* notify call chain on event */
@@ -313,6 +408,10 @@ static int fsa4480_usbc_analog_setup_switches_ucsi(
 		fsa4480_usbc_update_settings(fsa_priv, 0x18, 0x98);
 		regmap_write(fsa_priv->regmap, FSA4480_FUNCTION_ENABLE, 0x00);
 		dev_dbg(fsa_priv->dev, "%s: set reg[0x12] reset.\n",__func__);
+#ifdef CONFIG_NOTHING
+		dev_info(fsa_priv->dev, "%s: headset plug out\n", __func__);
+		fsa_dump_reg(fsa_priv);
+#endif
 		break;
 	default:
 		/* ignore other usb connection modes */
@@ -443,6 +542,14 @@ int fsa4480_switch_event(struct device_node *node,
 
 	switch (event) {
 	case FSA_MIC_GND_SWAP:
+#ifdef CONFIG_NOTHING
+		if (is_dio4480() || is_was4780()) {
+			dev_info(fsa_priv->dev, "%s: ignore mic-gnd swap event, %s solution\n",
+				 __func__, is_dio4480() ? "dio4480" : "was4780");
+			fsa_dump_reg(fsa_priv);
+			break;
+		}
+#endif
 		regmap_read(fsa_priv->regmap, FSA4480_SWITCH_CONTROL,
 				&fsa_priv->switch_control);
 		if ((fsa_priv->switch_control & 0x07) == 0x07)
@@ -451,6 +558,9 @@ int fsa4480_switch_event(struct device_node *node,
 			fsa_priv->switch_control = 0x7;
 		fsa4480_usbc_update_settings(fsa_priv, fsa_priv->switch_control,
 					     0x9F);
+#ifdef CONFIG_NOTHING
+		fsa_dump_reg(fsa_priv);
+#endif
 		break;
 	case FSA_USBC_ORIENTATION_CC1:
 		fsa4480_usbc_update_settings(fsa_priv, 0x18, 0xF8);
@@ -518,7 +628,17 @@ static int fsa4480_probe(struct i2c_client *i2c,
 		goto err_data;
 	}
 
+#ifdef CONFIG_NOTHING
+	regmap_read(fsa_priv->regmap, FSA4480_DEVICE_ID, &device_id);
+	dev_info(fsa_priv->dev, "%s: usb switch device_id(%u)\n", __func__, device_id);
+#endif
 	fsa4480_update_reg_defaults(fsa_priv->regmap);
+#ifdef CONFIG_NOTHING
+	if (is_was4780()) {
+		regmap_write(fsa_priv->regmap, FSA4480_RESET, 0x01);
+		msleep(1);
+	}
+#endif
 
 	fsa_priv->nb.notifier_call = fsa4480_usbc_event_changed;
 	fsa_priv->nb.priority = 0;

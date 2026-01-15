@@ -63,6 +63,17 @@
 #include <linux/dma-mapping.h>
 #include "focaltech_common.h"
 
+#if IS_ENABLED(CONFIG_TOUCHSCREEN_NOTHING_TOUCHFEATURE)
+#include "../nothing/nothing_touch.h"
+#define FTS_NOTHING_TOUCHFEATURE
+#define EXPERT_ARRAY_SIZE 3
+
+#define PANEL_ORIENTATION_DEGREE_0      0
+#define PANEL_ORIENTATION_DEGREE_90     1
+#define PANEL_ORIENTATION_DEGREE_180    2
+#define PANEL_ORIENTATION_DEGREE_270    3
+#endif
+
 /*****************************************************************************
 * Private constant and macro definitions using #define
 *****************************************************************************/
@@ -106,18 +117,6 @@
 #define FTS_REG_FOD_INFO                       0xE1
 #define FTS_REG_FOD_INFO_LEN                   9
 
-#define FTS_NOTHING_TOUCHFEATURE
-#define FTS_TOUCHSCREEN_FOD
-
-#define EXPERT_ARRAY_SIZE                   3
-#define PANEL_ORIENTATION_DEGREE_0          0   /* normal portrait orientation */
-#define PANEL_ORIENTATION_DEGREE_90         1   /* anticlockwise 90 degrees */
-#define PANEL_ORIENTATION_DEGREE_180        2   /* anticlockwise 180 degrees */
-#define PANEL_ORIENTATION_DEGREE_270        3   /* anticlockwise 270 degrees */
-
-#define FTS_FOD_ENABLED(ts_data) \
-    (((ts_data)->fod_status != -1) && ((ts_data)->fod_status != 100))
-
 /*****************************************************************************
 *  Alternative mode (When something goes wrong, the modules may be able to solve the problem.)
 *****************************************************************************/
@@ -139,9 +138,9 @@ struct ftxxxx_proc {
 };
 
 struct fts_ts_platform_data {
-    int irq_gpio;
+    u32 irq_gpio;
     u32 irq_gpio_flags;
-    int reset_gpio;
+    u32 reset_gpio;
     u32 reset_gpio_flags;
     bool have_key;
     u32 key_number;
@@ -153,11 +152,6 @@ struct fts_ts_platform_data {
     u32 x_min;
     u32 y_min;
     u32 max_touch_number;
-#ifdef FTS_NOTHING_TOUCHFEATURE
-    u32 touch_range_array[5];
-    u32 touch_def_array[4];
-    u32 touch_expert_array[4 * EXPERT_ARRAY_SIZE];
-#endif
 };
 
 struct ts_event {
@@ -184,6 +178,17 @@ struct pen_event {
     int tool_type;
 };
 
+struct fts_fod_info {
+    u8 fp_id;
+    u8 event_type;
+    u8 fp_area_rate;
+    u8 tp_area;
+    u16 fp_x;
+    u16 fp_y;
+    u8 fp_down;
+    u8 fp_down_report;
+};
+
 struct fts_ts_data {
     struct i2c_client *client;
     struct spi_device *spi;
@@ -198,10 +203,6 @@ struct fts_ts_data {
     struct delayed_work prc_work;
     struct delayed_work gesture_work;
     struct work_struct resume_work;
-    struct work_struct suspend_work;
-    struct work_struct power_supply_work;
-    struct notifier_block power_supply_notifier;
-    int charger_status;
     wait_queue_head_t ts_waitqueue;
     struct ftxxxx_proc proc;
     struct ftxxxx_proc proc_ta;
@@ -231,19 +232,22 @@ struct fts_ts_data {
     u8 edge_mode;
     bool gesture_support;   /* gesture enable or disable, default: disable */
     u8 gesture_bmode;       /*gesture buffer mode*/
-    u8 gesture_status;      /* bit0:doubletap bit1:singletap bit2:fod */
-    bool gesture_cmd_delay;
-    int fod_status;         /* -1 or 100: fod disabled */
-    int nonui_status;
-    bool finger_in_fod;
-    bool fod_finger_skip;
-    bool point_id_changed;
-    int overlap_area;
-    u8 old_point_id;
-    struct mutex cmd_update_mutex;
+    u8 fod_gesture_id;
+    u8 blank_up;
+#ifdef FTS_NOTHING_TOUCHFEATURE
+    int gesture_status;     /* bit0: doubletap, bit1: AOD/single tap */
+    u8 gesture_cmd;         /* value written to gesture ctrl reg (0xD1) */
+    bool gesture_cmd_delay; /* gesture change requested while suspended */
     int palm_sensor_switch;
     bool gamemode_enabled;
     bool is_expert_mode;
+    u8 lockdown_info[8];
+    struct mutex cmd_update_mutex;
+    /* charger notifier */
+    int charger_status;
+    struct work_struct power_supply_work;
+    struct notifier_block power_supply_notifier;
+#endif
 
     u8 pen_etype;
     struct pen_event pevent;
@@ -263,6 +267,7 @@ struct fts_ts_data {
     u8 *bus_tx_buf;
     u8 *bus_rx_buf;
     int bus_type;
+    struct fts_fod_info fod_info;
     struct regulator *vdd;
     struct regulator *iovdd;
 #if FTS_PINCTRL_EN
@@ -271,15 +276,12 @@ struct fts_ts_data {
     struct pinctrl_state *pins_suspend;
     struct pinctrl_state *pins_release;
 #endif
-#ifdef CONFIG_DRM_PANEL
-    struct notifier_block drm_notifier;
+#if defined(CONFIG_FB) || defined(CONFIG_DRM)
+    struct notifier_block fb_notif;
+#elif defined(CONFIG_HAS_EARLYSUSPEND)
+    struct early_suspend early_suspend;
 #endif
-};
-
-enum GESTURE_MODE_TYPE {
-    GESTURE_MODE_DOUBLETAP,
-    GESTURE_MODE_SINGLETAP,
-    GESTURE_MODE_FOD,
+    int single_tap_pressed;
 };
 
 enum _FTS_BUS_TYPE {
@@ -332,8 +334,6 @@ void fts_gesture_recovery(struct fts_ts_data *ts_data);
 int fts_gesture_readdata(struct fts_ts_data *ts_data, u8 *data);
 int fts_gesture_suspend(struct fts_ts_data *ts_data);
 int fts_gesture_resume(struct fts_ts_data *ts_data);
-int fts_fod_reg_write(u8 mask, bool enable);
-void fts_fod_recovery(struct fts_ts_data *ts_data);
 
 /* Apk and functions */
 int fts_create_apk_debug_channel(struct fts_ts_data *);

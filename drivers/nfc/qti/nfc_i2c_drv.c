@@ -5,6 +5,8 @@
 
 #include "nfc_common.h"
 
+static bool nfc_hw_exist = false;
+
 /**
  * i2c_disable_irq()
  *
@@ -129,10 +131,12 @@ ssize_t nfc_i2c_dev_read(struct file *filp, char __user *buf,
 	int ret;
 	char *tmp = NULL;
 	struct nfc_dev *nfc_dev = filp->private_data;
-	struct i2c_dev *i2c_dev = &nfc_dev->i2c_dev;
+	struct i2c_dev *i2c_dev;
 
 	if (!nfc_dev)
 		return -ENODEV;
+
+	i2c_dev = &nfc_dev->i2c_dev;
 
 	if (count > nfc_dev->kbuflen)
 		count = nfc_dev->kbuflen;
@@ -258,20 +262,37 @@ out:
 	return ret;
 }
 
+/*
+ * sysfs attributes (single definition of each, merged into one group)
+ */
 static ssize_t scan_stats_show(struct device *dev,
 				struct device_attribute *attr, char *buf)
 {
 	struct nfc_dev *nfc_dev = dev_get_drvdata(dev);
 	int value;
+
+	/* group is created early in probe, before clientdata is set */
+	if (!nfc_dev)
+		return -ENODEV;
+
 	value = gpio_get_value(nfc_dev->gpio.clkreq);
 
-	return scnprintf(buf, PAGE_SIZE,"%d\n", value);
+	return scnprintf(buf, PAGE_SIZE, "%d\n", value);
 }
 
 static DEVICE_ATTR_RO(scan_stats);
 
+static ssize_t nfc_state_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n", nfc_hw_exist);
+}
+
+static DEVICE_ATTR_RO(nfc_state);
+
 static struct attribute *nfc_i2c_attrs[] = {
 	&dev_attr_scan_stats.attr,
+	&dev_attr_nfc_state.attr,
 	NULL,
 };
 
@@ -299,23 +320,29 @@ int nfc_i2c_dev_probe(struct i2c_client *client, const struct i2c_device_id *id)
 
 	pr_debug("%s: enter\n", __func__);
 
+	ret = sysfs_create_group(&client->dev.kobj, &nfc_i2c_attr_grp);
+	if (ret) {
+		pr_err("%s : sysfs_create_group failed\n", __func__);
+		goto err;
+	}
+
 	//retrieve details of gpios from dt
 
 	ret = nfc_parse_dt(&client->dev, &nfc_gpio, &nfc_ldo, PLATFORM_IF_I2C);
 	if (ret) {
 		pr_err("%s : failed to parse dt\n", __func__);
-		goto err;
+		goto err_remove_sysfs;
 	}
 
 	if (!i2c_check_functionality(client->adapter, I2C_FUNC_I2C)) {
 		pr_err("%s : need I2C_FUNC_I2C\n", __func__);
 		ret = -ENODEV;
-		goto err;
+		goto err_remove_sysfs;
 	}
 	nfc_dev = kzalloc(sizeof(struct nfc_dev), GFP_KERNEL);
 	if (nfc_dev == NULL) {
 		ret = -ENOMEM;
-		goto err;
+		goto err_remove_sysfs;
 	}
 	nfc_dev->interface = PLATFORM_IF_I2C;
 	nfc_dev->i2c_dev.client = client;
@@ -393,11 +420,8 @@ int nfc_i2c_dev_probe(struct i2c_client *client, const struct i2c_device_id *id)
 		goto err_nfcc_hw_check;
 	}
 
-	ret = sysfs_create_group(&client->dev.kobj, &nfc_i2c_attr_grp);
-	if (ret) {
-		pr_err("%s: sysfs_create_group failed\n", __func__);
-		goto err_nfcc_hw_check;
-	}
+	/* sysfs group is already created at the top of probe */
+	nfc_hw_exist = true;
 
 	device_init_wakeup(&client->dev, true);
 	i2c_dev->irq_wake_up = false;
@@ -418,15 +442,17 @@ err_nfc_misc_remove:
 err_mutex_destroy:
 	mutex_destroy(&nfc_dev->dev_ref_mutex);
 	mutex_destroy(&nfc_dev->read_mutex);
-	gpio_free(nfc_dev->gpio.clkreq);
+	gpio_free(nfc_gpio.clkreq);
 err_free_dwl_req:
-	gpio_free(nfc_dev->gpio.dwl_req);
+	gpio_free(nfc_gpio.dwl_req);
 err_free_irq:
-	gpio_free(nfc_dev->gpio.irq);
+	gpio_free(nfc_gpio.irq);
 err_free_ven:
-	gpio_free(nfc_dev->gpio.ven);
+	gpio_free(nfc_gpio.ven);
 err_free_nfc_dev:
 	kfree(nfc_dev);
+err_remove_sysfs:
+	sysfs_remove_group(&client->dev.kobj, &nfc_i2c_attr_grp);
 err:
 	pr_err("%s: failed\n", __func__);
 	return ret;
@@ -444,6 +470,8 @@ int nfc_i2c_dev_remove(struct i2c_client *client)
 		ret = -ENODEV;
 		return ret;
 	}
+
+	sysfs_remove_group(&client->dev.kobj, &nfc_i2c_attr_grp);
 
 	gpio_set_value(nfc_dev->gpio.ven, 0);
 	// HW dependent delay before LDO goes into LPM mode

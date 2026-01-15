@@ -188,6 +188,12 @@ config PINCTRL_SDM845
          Qualcomm Technologies Inc TLMM block found on the Qualcomm
          Technologies Inc SDM845 platform.
 
+config PINCTRL_MSM_S2IDLE_DUMP
+        bool "Qualcomm Pinctrl RBS Dump"
+        depends on GPIOLIB && DEBUG_FS
+        help
+          Say yes here to enable gpio dump during s2idle.
+
 config PINCTRL_SM8150
        tristate "Qualcomm Technologies Inc SM8150 pin controller driver"
        depends on GPIOLIB && OF

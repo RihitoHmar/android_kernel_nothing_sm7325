@@ -4329,6 +4329,10 @@ static int dwc3_msm_usb_set_role(struct device *dev, enum usb_role role)
 
 	dbg_log_string("cur_role:%s new_role:%s\n", usb_role_string(cur_role),
 						usb_role_string(role));
+#ifdef CONFIG_NOTHING
+	dev_err(mdwc->dev, "%s: dr_mode=%d role_requested=%s\n",
+			__func__, dwc->dr_mode, usb_role_string(role));
+#endif
 
 	/*
 	 * For boot up without USB cable connected case, don't check
@@ -5640,6 +5644,9 @@ static int dwc3_otg_start_peripheral(struct dwc3_msm *mdwc, int on)
 		atomic_read(&mdwc->dev->power.usage_count));
 
 	if (on) {
+#ifdef CONFIG_NOTHING
+		dev_err(mdwc->dev, "%s: turn on gadget\n", __func__);
+#endif
 		dev_dbg(mdwc->dev, "%s: turn on gadget %s\n",
 					__func__, dwc->gadget.name);
 
@@ -5680,6 +5687,9 @@ static int dwc3_otg_start_peripheral(struct dwc3_msm *mdwc, int on)
 		schedule_delayed_work(&mdwc->perf_vote_work,
 				msecs_to_jiffies(1000 * PM_QOS_SAMPLE_SEC));
 	} else {
+#ifdef CONFIG_NOTHING
+		dev_err(mdwc->dev, "%s: turn off gadget\n", __func__);
+#endif
 		dev_dbg(mdwc->dev, "%s: turn off gadget %s\n",
 					__func__, dwc->gadget.name);
 		cancel_delayed_work_sync(&mdwc->perf_vote_work);
