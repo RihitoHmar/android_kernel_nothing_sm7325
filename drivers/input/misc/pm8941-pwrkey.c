@@ -189,6 +189,9 @@ static irqreturn_t pm8941_pwrkey_irq(int irq, void *_data)
 	input_sync(pwrkey->input);
 	dev_info(pwrkey->dev, "KEY_EVENT: keycode %d val 0x%02x\n", pwrkey->code, sts);
 
+	dev_info(pwrkey->dev, "Key event reported: code=%d, status=%d\n",
+		pwrkey->code, sts);
+
 	return IRQ_HANDLED;
 }
 

@@ -234,6 +234,10 @@ source "drivers/nothing_stability/Kconfig"
 
 source "drivers/nothing_thermal/Kconfig"
 
+source "drivers/nothing_performance/Kconfig"
+
+source "drivers/oem-bootinfo/Kconfig"
+
 source "drivers/kjson/Kconfig"
 
 endmenu

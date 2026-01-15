@@ -67,7 +67,10 @@ obj-$(CONFIG_ST21NFC)           += st21nfc.o
 obj-$(CONFIG_WIGIG_SENSING_SPI)	+= wigig_sensing.o
 obj-$(CONFIG_HISI_HIKEY_USB)	+= hisi_hikey_usb.o
 obj-$(CONFIG_NT_HWID)		+= hardware_id.o
+obj-$(CONFIG_NT_HWID_SPACEWAR)	+= hardware_id_Spacewar.o
 obj-$(CONFIG_NT_SECURE_STATE)	+= secure_state.o
 obj-$(CONFIG_NT_SLOT_STATE)	+= slot_status.o
+obj-$(CONFIG_NOTH_CABLE_DETECT)	+= cable_detect.o
+obj-$(CONFIG_ICS_HAPTIC_DRV)  += haptic/
 
 obj-$(CONFIG_NTSYNC)		+= ntsync.o

@@ -727,6 +727,59 @@ void dsi_panel_set_fod_ui(struct dsi_panel *panel, bool status)
 	sysfs_notify(&panel->parent->kobj, NULL, "fod_ui");
 }
 
+bool dsi_panel_has_lhbm(struct dsi_panel *panel)
+{
+	struct dsi_display_mode_priv_info *priv_info;
+
+	if (!panel || !panel->cur_mode || !panel->cur_mode->priv_info)
+		return false;
+
+	priv_info = panel->cur_mode->priv_info;
+
+	return priv_info->cmd_sets[DSI_CMD_SET_LHBM_ON].count &&
+		priv_info->cmd_sets[DSI_CMD_SET_LHBM_OFF].count;
+}
+
+int dsi_panel_set_lhbm_state(struct dsi_panel *panel, bool enable)
+{
+	enum dsi_cmd_set_type type;
+	int rc = 0;
+
+	if (!panel) {
+		DSI_ERR("invalid params\n");
+		return -EINVAL;
+	}
+
+	mutex_lock(&panel->panel_lock);
+
+	if (!panel->panel_initialized) {
+		panel->lhbm_state = false;
+		goto exit;
+	}
+
+	if (!dsi_panel_has_lhbm(panel)) {
+		rc = -EOPNOTSUPP;
+		goto exit;
+	}
+
+	if (panel->lhbm_state == enable)
+		goto exit;
+
+	type = enable ? DSI_CMD_SET_LHBM_ON : DSI_CMD_SET_LHBM_OFF;
+	rc = dsi_panel_tx_cmd_set(panel, type);
+	if (rc) {
+		DSI_ERR("[%s] failed to send lhbm %s cmds, rc=%d\n",
+				panel->name, enable ? "on" : "off", rc);
+		goto exit;
+	}
+
+	panel->lhbm_state = enable;
+	DSI_DEBUG("[%s] lhbm %s\n", panel->name, enable ? "on" : "off");
+exit:
+	mutex_unlock(&panel->panel_lock);
+	return rc;
+}
+
 bool dsi_panel_get_force_fod_ui(struct dsi_panel *panel)
 {
 	return panel->force_fod_ui;
@@ -1977,6 +2030,8 @@ const char *cmd_set_prop_map[DSI_CMD_SET_MAX] = {
 	"qcom,mdss-dsi-doze-lbm-command",
 	"qcom,mdss-dsi-dispparam-bc-120hz-command",
 	"qcom,mdss-dsi-dispparam-bc-60hz-command",
+	"qcom,mdss-dsi-lhbm-on-command",
+	"qcom,mdss-dsi-lhbm-off-command",
 };
 
 const char *cmd_set_state_map[DSI_CMD_SET_MAX] = {
@@ -2013,6 +2068,8 @@ const char *cmd_set_state_map[DSI_CMD_SET_MAX] = {
 	"qcom,mdss-dsi-doze-lbm-command-state",
 	"qcom,mdss-dsi-dispparam-bc-120hz-command-state",
 	"qcom,mdss-dsi-dispparam-bc-60hz-command-state",
+	"qcom,mdss-dsi-lhbm-on-command-state",
+	"qcom,mdss-dsi-lhbm-off-command-state",
 };
 
 int dsi_panel_get_cmd_pkt_count(const char *data, u32 length, u32 *cnt)
@@ -4778,6 +4835,11 @@ int dsi_panel_set_lp1(struct dsi_panel *panel)
 		return -EINVAL;
 	}
 
+#ifdef CONFIG_NOTHING
+	if (panel->lhbm_state)
+		dsi_panel_set_lhbm_state(panel, false);
+#endif
+
 	mutex_lock(&panel->panel_lock);
 	if (!panel->panel_initialized)
 		goto exit;
@@ -5356,6 +5418,9 @@ int dsi_panel_disable(struct dsi_panel *panel)
 	panel->panel_initialized = false;
 	panel->power_mode = SDE_MODE_DPMS_OFF;
 	panel->doze_status = DSI_DOZE_OFF;
+#ifdef CONFIG_NOTHING
+	panel->lhbm_state = false;
+#endif
 
 #ifdef CONFIG_NOTHING
 	finger_hbm_flag = 0;

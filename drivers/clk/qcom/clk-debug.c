@@ -17,6 +17,11 @@
 #include "clk-debug.h"
 #include "gdsc-debug.h"
 
+#ifdef CONFIG_NOTHING_POWERINFO_STANDBY
+#include <linux/proc_fs.h>
+#include "common.h"
+#endif
+
 static struct clk_hw *measure;
 
 static DEFINE_SPINLOCK(clk_reg_lock);

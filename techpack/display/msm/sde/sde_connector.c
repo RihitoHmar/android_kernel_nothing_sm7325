@@ -164,7 +164,8 @@ static int sde_backlight_device_update_status(struct backlight_device *bd)
 		dsi_display->panel->bl_config.real_bl_level = bl_lvl;
 
 		/* FOD HBM or manual HBM overrides the level */
-		if (brightness && (finger_hbm_flag || hbm_mode_flag)) {
+		if (brightness && (hbm_mode_flag || (finger_hbm_flag &&
+				!dsi_panel_has_lhbm(dsi_display->panel)))) {
 			SDE_DEBUG("update hbm brightness\n");
 			bl_lvl = dsi_display->panel->bl_config.bl_hbm_level;
 		}
@@ -937,7 +938,7 @@ static int _sde_connector_update_finger_hbm_status(
 	struct sde_connector *c_conn;
 	struct dsi_display *display;
 	struct dsi_backlight_config *bl;
-	bool is_aosp, status = false, want;
+	bool is_aosp, status = false, want, lhbm;
 
 	if (!connector) {
 		SDE_ERROR("invalid argument\n");
@@ -951,6 +952,7 @@ static int _sde_connector_update_finger_hbm_status(
 		return -EINVAL;
 	}
 	bl = &display->panel->bl_config;
+	lhbm = dsi_panel_has_lhbm(display->panel);
 
 	if (display->panel->power_mode == SDE_MODE_DPMS_OFF) {
 		finger_hbm_flag = 0;
@@ -977,7 +979,7 @@ static int _sde_connector_update_finger_hbm_status(
 	}
 
 	/* don't enter FOD HBM if userspace brightness is already higher */
-	if (want && bl->real_bl_level >= bl->bl_hbm_level) {
+	if (want && !lhbm && bl->real_bl_level >= bl->bl_hbm_level) {
 		c_conn->fingerlayer_dirty = false;
 		return 0;
 	}
@@ -998,12 +1000,16 @@ static int _sde_connector_update_finger_hbm_status(
 			mutex_unlock(&c_conn->lock);
 			c_conn->last_panel_power_mode = SDE_MODE_DPMS_ON;
 		}
+		if (lhbm)
+			dsi_panel_set_lhbm_state(display->panel, true);
 		if (c_conn->bl_device)
 			_sde_backlight_update_status_sync(c_conn->bl_device);
 		if (!is_aosp)
 			_sde_connector_wait_vblank(connector, c_conn);
 	} else {
 		SDE_DEBUG("close hbm\n");
+		if (lhbm)
+			dsi_panel_set_lhbm_state(display->panel, false);
 		if (c_conn->bl_device)
 			_sde_backlight_update_status_sync(c_conn->bl_device);
 		if (!is_aosp)
@@ -3751,6 +3757,37 @@ static ssize_t kobj_hbm_mode_show(struct kobject *kobj,
 	return scnprintf(buf, PAGE_SIZE, "%d\n", hbm_mode_flag);
 }
 
+static ssize_t fp_status_store(struct kobject *kobj,
+		struct kobj_attribute *attr, const char *buf, size_t size)
+{
+	struct sde_connector *c_conn = panel_feature_sde_conn;
+	unsigned long val;
+	int rc;
+
+	if (!c_conn)
+		return -ENODEV;
+
+	rc = kstrtoul(buf, 0, &val);
+	if (rc)
+		return rc;
+
+	val = !!val;
+	if (c_conn->finger_flag != val) {
+		c_conn->finger_flag = val;
+		c_conn->fingerlayer_dirty = true;
+	}
+
+	_sde_connector_update_finger_hbm_status(&c_conn->base);
+
+	return size;
+}
+
+static ssize_t fp_status_show(struct kobject *kobj,
+		struct kobj_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n", finger_hbm_flag);
+}
+
 static ssize_t store_skip_frame_mode(struct kobject *kobj,
 		struct kobj_attribute *attr, const char *buf, size_t size)
 {
@@ -3817,6 +3854,8 @@ static ssize_t panel_id3_show(struct kobject *kobj,
 
 static struct kobj_attribute hbm_mode_kobj_attr =
 	__ATTR(hbm_mode, 0644, kobj_hbm_mode_show, kobj_hbm_mode_store);
+static struct kobj_attribute fp_status_attr =
+	__ATTR(fp_status, 0644, fp_status_show, fp_status_store);
 static struct kobj_attribute skip_frame_mode_attr =
 	__ATTR(skip_frame_mode, 0644, show_skip_frame_mode,
 			store_skip_frame_mode);
@@ -3829,6 +3868,7 @@ static struct kobj_attribute panel_id3_attr =
 
 static struct attribute *panel_feature_attributes[] = {
 	&hbm_mode_kobj_attr.attr,
+	&fp_status_attr.attr,
 	&skip_frame_mode_attr.attr,
 	&panel_id1_attr.attr,
 	&panel_id2_attr.attr,

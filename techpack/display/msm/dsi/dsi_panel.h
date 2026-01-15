@@ -337,6 +337,7 @@ struct dsi_panel {
 	bool fod_ui;
 	bool force_fod_ui;
 	bool force_fod_dim_alpha;
+	bool lhbm_state;
 #endif
 
 	enum dsi_doze_type doze_status;
@@ -484,6 +485,8 @@ bool dsi_panel_get_fod_ui(struct dsi_panel *panel);
 void dsi_panel_set_fod_ui(struct dsi_panel *panel, bool status);
 bool dsi_panel_get_force_fod_ui(struct dsi_panel *panel);
 u8 dsi_panel_get_fod_dim_alpha(struct dsi_panel *panel);
+bool dsi_panel_has_lhbm(struct dsi_panel *panel);
+int dsi_panel_set_lhbm_state(struct dsi_panel *panel, bool enable);
 #endif
 
 void dsi_set_backlight_control(struct dsi_panel *panel);

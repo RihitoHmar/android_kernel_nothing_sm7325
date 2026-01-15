@@ -1168,6 +1168,8 @@ static void handle_uaudio_stream_req(struct qmi_handle *handle,
 
 	uadev[pcm_card_num].ctrl_intf = chip->ctrl_intf;
 
+	atomic_inc(&chip->usage_count);
+
 	if (!req_msg->enable) {
 		info = &uadev[pcm_card_num].info[info_idx];
 		if (info->data_ep_pipe) {
@@ -1199,6 +1201,8 @@ static void handle_uaudio_stream_req(struct qmi_handle *handle,
 		ret = prepare_qmi_response(subs, req_msg, &resp, info_idx);
 
 	mutex_unlock(&chip->dev_lock);
+
+	atomic_dec(&chip->usage_count);
 
 response:
 	if (!req_msg->enable && ret != -EINVAL && ret != -ENODEV) {

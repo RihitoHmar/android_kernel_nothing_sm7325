@@ -26,6 +26,7 @@
 #include <linux/ipc_logging.h>
 #include <linux/suspend.h>
 #include <soc/qcom/subsystem_notif.h>
+#include <linux/nt_error_report.h>
 
 #include "rpmsg_internal.h"
 #include "qcom_glink_native.h"
@@ -55,6 +56,9 @@ do {									     \
 
 #define RPM_GLINK_CID_MIN	1
 #define RPM_GLINK_CID_MAX	65536
+
+#define FIRST_ALERT_TIME 20
+#define ALERT_TIME 500
 
 static int should_wake;
 int glink_resume_pkt;
@@ -168,6 +172,9 @@ struct qcom_glink {
 
 	void *ilc;
 	struct cpumask cpu_mask;
+
+	int timeout_count;
+	int threshold;
 };
 
 enum {
@@ -1623,6 +1630,14 @@ static int qcom_glink_request_intent(struct qcom_glink *glink,
 				 atomic_read(&glink->in_reset), 10 * HZ);
 	if (!ret) {
 		dev_err(glink->dev, "intent request ack timed out\n");
+		glink->timeout_count++;
+		if (!(glink->timeout_count % glink->threshold)) {
+			glink->threshold = ALERT_TIME;
+			dev_err(glink->dev,
+				"glink_timeout_channel: %s, glink_timeout_count: %d\n",
+				glink->name, glink->timeout_count);
+			nt_er_in_schedule(NT_GLINK_ERR);
+		}
 		ret = -ETIMEDOUT;
 	} else if (atomic_read(&glink->in_reset)) {
 		CH_INFO(channel, "ssr detected\n");
@@ -2175,6 +2190,7 @@ struct qcom_glink *qcom_glink_native_probe(struct device *dev,
 
 	glink->features = features;
 	glink->intentless = intentless;
+	glink->threshold = FIRST_ALERT_TIME;
 
 	spin_lock_init(&glink->tx_lock);
 	spin_lock_init(&glink->rx_lock);

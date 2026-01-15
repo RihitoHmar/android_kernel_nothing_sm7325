@@ -20,6 +20,7 @@
 #include <linux/spi/spi.h>
 #include <linux/spi/spi-msm-geni.h>
 #include <linux/pinctrl/consumer.h>
+#include <linux/spi/spi-msm-geni.h>
 
 #define SPI_NUM_CHIPSELECT	(4)
 #define SPI_XFER_TIMEOUT_MS	(1500)
@@ -283,13 +284,6 @@ static int spi_slv_abort(struct spi_master *spi)
 	complete_all(&mas->tx_cb);
 	complete_all(&mas->rx_cb);
 	return 0;
-}
-
-int geni_spi_get_master_irq(struct spi_device *spi)
-{
-	struct spi_geni_master *mas = spi_master_get_devdata(spi->master);
-
-	return mas->irq;
 }
 
 static struct spi_master *get_spi_master(struct device *dev)

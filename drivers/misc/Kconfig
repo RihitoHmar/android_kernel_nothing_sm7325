@@ -523,10 +523,22 @@ config HISI_HIKEY_USB
 	help
 	  If you say yes here you get support for usb functionality of HiSilicon Hikey Platform.
 
+config NOTH_CABLE_DETECT
+	tristate "Nothing antenna cable detect driver support"
+	help
+		Say Y here to support Nothing antenna cable detect driver
+		If unsure, say N
+
 config NT_HWID
         bool "NT Hardware ID Driver"
         help
           NT Hardware ID Driver.
+
+config NT_HWID_SPACEWAR
+        bool "NT Hardware ID Driver Spacewar"
+        depends on !NT_HWID
+        help
+          NT Hardware ID Driver Spacewar.
 
 config NT_SECURE_STATE
         bool "NT Secure State Driver"
@@ -564,4 +576,5 @@ source "drivers/misc/cxl/Kconfig"
 source "drivers/misc/ocxl/Kconfig"
 source "drivers/misc/cardreader/Kconfig"
 source "drivers/misc/habanalabs/Kconfig"
+source "drivers/misc/haptic/Kconfig"
 endmenu

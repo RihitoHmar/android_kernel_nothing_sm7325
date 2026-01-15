@@ -1,13 +1,14 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Copyright (c) 2018-2019, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2018-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2023 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 #ifndef FSA4480_I2C_H
 #define FSA4480_I2C_H
 
+#include <linux/types.h>
 #include <linux/of.h>
 #include <linux/notifier.h>
-#include <linux/types.h>
 
 enum fsa_function {
 	FSA_MIC_GND_SWAP,
@@ -25,9 +26,25 @@ int fsa4480_reg_notifier(struct notifier_block *nb,
 int fsa4480_unreg_notifier(struct notifier_block *nb,
 			   struct device_node *node);
 #ifdef CONFIG_NOTHING
-bool is_dio4480(void);
-bool is_was4780(void);
-#endif
+bool is_fsa4480_odm_method(void);
+int odm_wcd_sleep_before(void);
+int odm_wcd_sleep_after(void);
+#else
+static inline bool is_fsa4480_odm_method(void)
+{
+	return false;
+}
+
+static inline int odm_wcd_sleep_before(void)
+{
+	return 0;
+}
+
+static inline int odm_wcd_sleep_after(void)
+{
+	return 0;
+}
+#endif /* CONFIG_NOTHING */
 #else
 static inline int fsa4480_switch_event(struct device_node *node,
 				       enum fsa_function event)
@@ -46,19 +63,21 @@ static inline int fsa4480_unreg_notifier(struct notifier_block *nb,
 {
 	return 0;
 }
+
+static inline bool is_fsa4480_odm_method(void)
+{
+	return false;
+}
+
+static inline int odm_wcd_sleep_before(void)
+{
+	return 0;
+}
+
+static inline int odm_wcd_sleep_after(void)
+{
+	return 0;
+}
 #endif /* CONFIG_QCOM_FSA4480_I2C */
 
-#if !defined(CONFIG_QCOM_FSA4480_I2C) || !defined(CONFIG_NOTHING)
-static inline bool is_dio4480(void)
-{
-	return false;
-}
-
-static inline bool is_was4780(void)
-{
-	return false;
-}
-#endif
-
 #endif /* FSA4480_I2C_H */
-

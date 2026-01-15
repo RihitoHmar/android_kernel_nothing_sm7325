@@ -10,6 +10,9 @@
 #include <linux/of_device.h>
 #include <linux/platform_device.h>
 #include <linux/string.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
+#include <linux/uaccess.h>
 
 /* SDAM NVMEM register offsets: */
 #define REG_PUSH_PTR		0x46
@@ -29,6 +32,19 @@ struct pmic_pon_log_entry {
 #define FIFO_MAX_ENTRY_COUNT	(FIFO_SIZE / FIFO_ENTRY_SIZE)
 
 #define IPC_LOG_PAGES	3
+
+/*
+ * Reduced device struct: only what this (single-SDAM) driver needs.
+ * The Nothing Phone(3) version also carries a log array, multiple nvmem
+ * devices and FIFO counters; those belong to its larger parse rewrite.
+ */
+struct pmic_pon_log_dev {
+	struct device			*dev;
+	void				*ipc_log;
+	int				pon_fault_detected;
+	int				pon_fault_skip;
+	int				pon_panic_enable;
+};
 
 enum pmic_pon_state {
 	PMIC_PON_STATE_FAULT0		= 0x0,
@@ -254,10 +270,11 @@ static int pmic_pon_log_print_reason(char *buf, int buf_size, u8 data,
 
 #define BUF_SIZE 128
 
+/* Existing behaviour in this tree: panic on GP_FAULT if CONFIG_GP_FAULT_PANIC. */
 bool trigger_panic = 0;
 
 static int pmic_pon_log_parse_entry(const struct pmic_pon_log_entry *entry,
-		void *ipc_log)
+		void *ipc_log, struct pmic_pon_log_dev *pon_dev)
 {
 	char buf[BUF_SIZE];
 	const char *label = NULL;
@@ -445,13 +462,25 @@ static int pmic_pon_log_parse_entry(const struct pmic_pon_log_entry *entry,
 		ipc_log_string(ipc_log, "State=Unknown (0x%02X); %s\n",
 				entry->state, buf);
 
-	if(strstr(buf, "GP_FAULT"))
+	/* Existing GP_FAULT panic path (CONFIG_GP_FAULT_PANIC) */
+	if (strstr(buf, "GP_FAULT"))
 		trigger_panic = 1;
+
+	/* Fault flags exported through sysfs (Nothing OS userspace) */
+	if (strstr(buf, "S3_RESET_REASON=FAULT_N") || strstr(buf, "GP_FAULT") ||
+	    strstr(buf, "PBS_NACK") || strstr(buf, "PMIC_RB") ||
+	    strstr(buf, "OVLO") || strstr(buf, "UVLO")) {
+		pon_dev->pon_fault_detected = 1;
+	}
+
+	if (strstr(buf, "RESTART_PON"))
+		pon_dev->pon_fault_skip = 1;
 
 	return 0;
 }
 
-static int pmic_pon_log_parse(struct nvmem_device *nvmem, void *ipc_log)
+static int pmic_pon_log_parse(struct pmic_pon_log_dev *pon_dev,
+			      struct nvmem_device *nvmem)
 {
 	int ret, i, addr, addr_start, addr_end;
 	struct pmic_pon_log_entry entry;
@@ -469,6 +498,9 @@ static int pmic_pon_log_parse(struct nvmem_device *nvmem, void *ipc_log)
 	addr_start = addr_end - FIFO_MAX_ENTRY_COUNT * FIFO_ENTRY_SIZE;
 	if (addr_start < REG_FIFO_DATA_START)
 		addr_start += FIFO_SIZE;
+
+	pon_dev->pon_fault_skip = 0;
+	pon_dev->pon_fault_detected = 0;
 
 	for (i = 0; i < FIFO_MAX_ENTRY_COUNT; i++) {
 		addr = addr_start + i * FIFO_ENTRY_SIZE;
@@ -489,7 +521,7 @@ static int pmic_pon_log_parse(struct nvmem_device *nvmem, void *ipc_log)
 			continue;
 		}
 
-		ret = pmic_pon_log_parse_entry(&entry, ipc_log);
+		ret = pmic_pon_log_parse_entry(&entry, pon_dev->ipc_log, pon_dev);
 		if (ret < 0)
 			return ret;
 	}
@@ -505,10 +537,51 @@ static int pmic_pon_log_parse(struct nvmem_device *nvmem, void *ipc_log)
 	return 0;
 }
 
+static ssize_t pon_fault_detected_show(struct device *dev,
+				       struct device_attribute *attr,
+				       char *buf)
+{
+	struct pmic_pon_log_dev *pon_dev = dev_get_drvdata(dev);
+
+	if (!pon_dev)
+		return -EINVAL;
+
+	pr_info("pon_fault_detected_show: %d %d\n",
+		pon_dev->pon_fault_detected, pon_dev->pon_fault_skip);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n",
+			 (pon_dev->pon_fault_detected && !pon_dev->pon_fault_skip));
+}
+
+static DEVICE_ATTR_RO(pon_fault_detected);
+
+static ssize_t pon_panic_enable_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct pmic_pon_log_dev *pon_dev = dev_get_drvdata(dev);
+	int new_value;
+	int ret;
+
+	if (!pon_dev)
+		return -EINVAL;
+
+	ret = kstrtoint(buf, 10, &new_value);
+	if (ret < 0)
+		return ret;
+
+	pon_dev->pon_panic_enable = new_value;
+	if (pon_dev->pon_panic_enable == 1 && pon_dev->pon_fault_detected == 1)
+		panic("pon error, get ram dump\n");
+
+	return count;
+}
+
+static DEVICE_ATTR_WO(pon_panic_enable);
+
 static int pmic_pon_log_probe(struct platform_device *pdev)
 {
+	struct pmic_pon_log_dev *pon_dev;
 	struct nvmem_device *nvmem;
-	void *ipc_log;
 	int ret = 0;
 
 	nvmem = devm_nvmem_device_get(&pdev->dev, "pon_log");
@@ -520,22 +593,42 @@ static int pmic_pon_log_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	ipc_log = ipc_log_context_create(IPC_LOG_PAGES, "pmic_pon", 0);
-	platform_set_drvdata(pdev, ipc_log);
+	pon_dev = devm_kzalloc(&pdev->dev, sizeof(*pon_dev), GFP_KERNEL);
+	if (!pon_dev)
+		return -ENOMEM;
 
-	ret = pmic_pon_log_parse(nvmem, ipc_log);
+	pon_dev->dev = &pdev->dev;
+	pon_dev->ipc_log = ipc_log_context_create(IPC_LOG_PAGES, "pmic_pon", 0);
+	platform_set_drvdata(pdev, pon_dev);
+
+	ret = pmic_pon_log_parse(pon_dev, nvmem);
 	if (ret < 0)
 		dev_err(&pdev->dev, "PMIC PON log parsing failed, ret=%d\n",
 			ret);
 
-	return ret;
+	ret = device_create_file(&pdev->dev, &dev_attr_pon_fault_detected);
+	if (ret)
+		dev_err(&pdev->dev, "Failed to create pon_fault_detected sysfs entry\n");
+
+	ret = device_create_file(&pdev->dev, &dev_attr_pon_panic_enable);
+	if (ret)
+		dev_err(&pdev->dev, "Failed to create pon_panic_enable sysfs entry\n");
+
+	/*
+	 * Parse/sysfs failures are non-fatal: returning an error here would
+	 * leave the sysfs files and ipc log context behind with no remove().
+	 */
+	return 0;
 }
 
 static int pmic_pon_log_remove(struct platform_device *pdev)
 {
-	void *ipc_log = platform_get_drvdata(pdev);
+	struct pmic_pon_log_dev *pon_dev = platform_get_drvdata(pdev);
 
-	ipc_log_context_destroy(ipc_log);
+	device_remove_file(&pdev->dev, &dev_attr_pon_fault_detected);
+	device_remove_file(&pdev->dev, &dev_attr_pon_panic_enable);
+
+	ipc_log_context_destroy(pon_dev->ipc_log);
 
 	return 0;
 }

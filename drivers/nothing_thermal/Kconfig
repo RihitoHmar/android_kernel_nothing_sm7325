@@ -7,3 +7,9 @@ config NOTHING_SIMULATED_NTC
 	  default y
 	  help
         Provide three thermal zones (front, frame and back) to get real shell temp.
+
+config NOTHING_VIRTUAL_NTC
+	  tristate "Virtual NTC driver"
+	  default n
+	  help
+	    Provide the thermal zones for virtual NTCs.
