@@ -791,6 +791,8 @@ int dsi_display_get_panel_vfp(void *display,
 
 struct dsi_display *get_main_display(void);
 
+unsigned int dsi_panel_get_refresh_rate(void);
+
 /**
  * dsi_display_dump_clks_state() - dump clocks state to console
  * @display:         Handle to display

@@ -23,6 +23,10 @@
 #include "sde_dsc_helper.h"
 #include "sde_vdc_helper.h"
 
+#define NT37705_PANEL_NAME "nt37705 amoled fhd+ 120hz cmd mode dsi visionox panel"
+
+struct dsi_panel *nt_panel;
+
 /**
  * topology is currently defined by a set of following 3 values:
  * 1. num of layer mixers
@@ -41,8 +45,10 @@
 #define DEFAULT_PANEL_PREFILL_LINES	25
 #define HIGH_REFRESH_RATE_THRESHOLD_TIME_US	500
 #define MIN_PREFILL_LINES      40
+#ifdef CONFIG_NOTHING
 #define WAITING_FOR_TE_MAX_TIMES		17
 #define BACKLIGHT_HBM_LEVEL		4094
+#endif
 
 static void dsi_dce_prepare_pps_header(char *buf, u32 pps_delay_ms)
 {
@@ -346,23 +352,13 @@ static int dsi_panel_power_on(struct dsi_panel *panel)
 {
 	int rc = 0;
 
-	rc = dsi_pwr_enable_regulator(&panel->power_info, true);
-	if (rc) {
-		DSI_ERR("[%s] failed to enable vregs, rc=%d\n",
-				panel->name, rc);
-		goto exit;
-	}
-
 	rc = dsi_panel_set_pinctrl_state(panel, true);
 	if (rc) {
 		DSI_ERR("[%s] failed to set pinctrl, rc=%d\n", panel->name, rc);
-		goto error_disable_vregs;
+		goto exit;
 	}
 
 	return 0;
-
-error_disable_vregs:
-	(void)dsi_pwr_enable_regulator(&panel->power_info, false);
 
 exit:
 	return rc;
@@ -386,8 +382,10 @@ static int dsi_panel_power_off(struct dsi_panel *panel)
 	if (gpio_is_valid(panel->reset_config.disp_en_gpio))
 		gpio_set_value(panel->reset_config.disp_en_gpio, 0);
 
-	if(!strcmp("rm692e5 amoled fhd+ 120hz cmd mode dsi visionox panel", panel->name))
+#ifdef CONFIG_NOTHING
+	if (!strcmp("rm692e5 amoled fhd+ 120hz cmd mode dsi visionox panel", panel->name))
 		mdelay(2);
+#endif
 
 	if (gpio_is_valid(panel->reset_config.lcd_mode_sel_gpio))
 		gpio_set_value(panel->reset_config.lcd_mode_sel_gpio, 0);
@@ -536,10 +534,39 @@ static int dsi_panel_wled_register(struct dsi_panel *panel,
 	return 0;
 }
 
+#ifdef CONFIG_NOTHING
+/* last requested brightness in UI scale (0..brightness_max_level) */
+static u32 dsi_panel_get_ui_brightness(struct dsi_panel *panel)
+{
+	struct dsi_backlight_config *bl = &panel->bl_config;
+
+	if (!bl->bl_max_level)
+		return 0;
+
+	return mult_frac(bl->real_bl_level, bl->brightness_max_level,
+			 bl->bl_max_level);
+}
+
+static enum dsi_cmd_set_type nt_pick_cmd(struct dsi_panel *panel,
+		enum dsi_cmd_set_type tier, enum dsi_cmd_set_type fallback)
+{
+	struct dsi_display_mode *mode = panel->cur_mode;
+
+	if (mode && mode->priv_info && mode->priv_info->cmd_sets[tier].count)
+		return tier;
+
+	return fallback;
+}
+#endif
+
 static int dsi_panel_update_backlight(struct dsi_panel *panel,
 	u32 bl_lvl)
 {
 	int rc = 0;
+#ifdef CONFIG_NOTHING
+	u32 brightness;
+	enum dsi_cmd_set_type aod_cmd = DSI_CMD_SET_LP1;
+#endif
 	unsigned long mode_flags = 0;
 	struct mipi_dsi_device *dsi = NULL;
 
@@ -553,6 +580,27 @@ static int dsi_panel_update_backlight(struct dsi_panel *panel,
 		mode_flags = dsi->mode_flags;
 		dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 	}
+
+#ifdef CONFIG_NOTHING
+	if (panel->power_mode == SDE_MODE_DPMS_LP1 ||
+	    panel->power_mode == SDE_MODE_DPMS_LP2) {
+		brightness = dsi_panel_get_ui_brightness(panel);
+		if (brightness > 0 && brightness < 360) {
+			aod_cmd = DSI_CMD_SET_AOD_5NIT;
+		} else if (brightness >= 360 && brightness < 1300) {
+			aod_cmd = DSI_CMD_SET_AOD_30NIT;
+		} else if (brightness >= 1300) {
+			aod_cmd = DSI_CMD_SET_AOD_60NIT;
+		}
+		aod_cmd = nt_pick_cmd(panel, aod_cmd, DSI_CMD_SET_LP1);
+		if (aod_cmd != DSI_CMD_SET_LP1) {
+			rc = dsi_panel_tx_cmd_set(panel, aod_cmd);
+			if (rc)
+				DSI_ERR("[%s] failed to send AOD cmd, rc=%d, cmd=%d\n",
+				       panel->name, rc, aod_cmd);
+		}
+	}
+#endif
 
 	if (panel->bl_config.bl_inverted_dbv)
 		bl_lvl = (((bl_lvl & 0xff) << 8) | (bl_lvl >> 8));
@@ -749,7 +797,9 @@ int dsi_panel_set_backlight(struct dsi_panel *panel, u32 bl_lvl)
 		return 0;
 	}
 
+#ifndef CONFIG_NOTHING
 	DSI_DEBUG("backlight type:%d lvl:%d\n", bl->type, bl_lvl);
+#endif
 	switch (bl->type) {
 	case DSI_BACKLIGHT_WLED:
 		rc = backlight_device_set_brightness(bl->raw_bd, bl_lvl);
@@ -1908,6 +1958,12 @@ const char *cmd_set_prop_map[DSI_CMD_SET_MAX] = {
 	"qcom,video-to-cmd-mode-switch-commands",
 	"qcom,video-to-cmd-mode-post-switch-commands",
 	"qcom,mdss-dsi-panel-status-command",
+	"qcom,mdss-dsi-aod-command-5nit",
+	"qcom,mdss-dsi-aod-command-30nit",
+	"qcom,mdss-dsi-aod-command-60nit",
+	"qcom,mdss-dsi-lp1-command-5nit",
+	"qcom,mdss-dsi-lp1-command-30nit",
+	"qcom,mdss-dsi-lp1-command-60nit",
 	"qcom,mdss-dsi-lp1-command",
 	"qcom,mdss-dsi-lp2-command",
 	"qcom,mdss-dsi-nolp-command",
@@ -1938,6 +1994,12 @@ const char *cmd_set_state_map[DSI_CMD_SET_MAX] = {
 	"qcom,video-to-cmd-mode-switch-commands-state",
 	"qcom,video-to-cmd-mode-post-switch-commands-state",
 	"qcom,mdss-dsi-panel-status-command-state",
+	"qcom,mdss-dsi-aod-command-5nit-state",
+	"qcom,mdss-dsi-aod-command-30nit-state",
+	"qcom,mdss-dsi-aod-command-60nit-state",
+	"qcom,mdss-dsi-lp1-command-5nit-state",
+	"qcom,mdss-dsi-lp1-command-30nit-state",
+	"qcom,mdss-dsi-lp1-command-60nit-state",
 	"qcom,mdss-dsi-lp1-command-state",
 	"qcom,mdss-dsi-lp2-command-state",
 	"qcom,mdss-dsi-nolp-command-state",
@@ -3821,6 +3883,20 @@ static void dsi_panel_sysfs_deinit(struct dsi_panel *panel)
 }
 #endif
 
+int nt_is_panel_detected(void)
+{
+	if (!nt_panel) {
+		DSI_DEBUG("nt panel not bound\n");
+		return 0;
+	}
+
+	if (strcmp(nt_panel->name, NT37705_PANEL_NAME))
+		return 0;
+
+	DSI_DEBUG("panel name detected\n");
+	return 1;
+}
+
 struct dsi_panel *dsi_panel_get(struct device *parent,
 				struct device_node *of_node,
 				struct device_node *parser_node,
@@ -3937,6 +4013,14 @@ struct dsi_panel *dsi_panel_get(struct device *parent,
 	if (rc)
 		DSI_DEBUG("failed to parse esd config, rc=%d\n", rc);
 
+#ifdef CONFIG_NOTHING
+	if (!strcmp(panel->name, NT37705_PANEL_NAME)) {
+		rc = nt_display_parse_switch_cmds(panel);
+		if (rc)
+			DSI_DEBUG("failed to parse switch cmds, rc=%d\n", rc);
+	}
+#endif
+
 	rc = dsi_panel_parse_doze(panel);
 	if (rc)
 		DSI_DEBUG("failed to parse doze, rc=%d", rc);
@@ -3948,7 +4032,11 @@ struct dsi_panel *dsi_panel_get(struct device *parent,
 		goto error;
 	}
 
+#ifdef CONFIG_NOTHING
 	panel->power_mode = SDE_MODE_DPMS_ON;
+#else
+	panel->power_mode = SDE_MODE_DPMS_OFF;
+#endif
 	panel->doze_status = DSI_DOZE_OFF;
 	drm_panel_init(&panel->drm_panel);
 	panel->drm_panel.dev = &panel->mipi_device.dev;
@@ -3963,21 +4051,28 @@ struct dsi_panel *dsi_panel_get(struct device *parent,
 
 #ifdef CONFIG_NOTHING
 	dsi_panel_sysfs_init(panel);
+	if (!strcmp(panel->name, NT37705_PANEL_NAME))
+		nt_panel = panel;
 #endif
 
 	return panel;
 error_vreg_put:
 	(void)dsi_panel_vreg_put(panel);
 error:
+#ifdef CONFIG_NOTHING
+	nt_display_free_switch_cmds(panel);
+#endif
 	kfree(panel);
 	return ERR_PTR(rc);
 }
 
 void dsi_panel_put(struct dsi_panel *panel)
 {
-
 #ifdef CONFIG_NOTHING
 	dsi_panel_sysfs_deinit(panel);
+	if (nt_panel == panel)
+		nt_panel = NULL;
+	nt_display_free_switch_cmds(panel);
 #endif
 
 	drm_panel_remove(&panel->drm_panel);
@@ -4565,16 +4660,26 @@ int dsi_panel_pre_prepare(struct dsi_panel *panel)
 
 	mutex_lock(&panel->panel_lock);
 
+	rc = dsi_pwr_enable_regulator(&panel->power_info, true);
+	if (rc) {
+		DSI_ERR("[%s] failed to enable vregs, rc=%d\n",
+				panel->name, rc);
+		goto error;
+	}
+
 	/*
 	 * If LP11_INIT is set, panel will be powered up here, not during
 	 * prepare(), but panel's reset will be called later, in prepare call.
 	 */
 	if (panel->lp11_init) {
 		rc = dsi_panel_power_on(panel);
-		if (rc)
+		if (rc) {
 			DSI_ERR("[%s] panel power on failed, rc=%d\n", panel->name, rc);
+			(void)dsi_pwr_enable_regulator(&panel->power_info, false);
+		}
 	}
 
+error:
 	mutex_unlock(&panel->panel_lock);
 	return rc;
 }
@@ -4663,6 +4768,10 @@ static int dsi_panel_set_doze(struct dsi_panel *panel, u32 bl_lvl)
 int dsi_panel_set_lp1(struct dsi_panel *panel)
 {
 	int rc = 0;
+#ifdef CONFIG_NOTHING
+	u32 brightness;
+	enum dsi_cmd_set_type lp1_cmd = DSI_CMD_SET_LP1;
+#endif
 
 	if (!panel) {
 		DSI_ERR("invalid params\n");
@@ -4684,7 +4793,20 @@ int dsi_panel_set_lp1(struct dsi_panel *panel)
 		panel->power_mode != SDE_MODE_DPMS_LP2)
 		dsi_pwr_panel_regulator_mode_set(&panel->power_info,
 			"ibb", REGULATOR_MODE_IDLE);
-	rc = dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_LP1);
+
+#ifdef CONFIG_NOTHING
+	brightness = dsi_panel_get_ui_brightness(panel);
+	if (brightness > 0 && brightness < 360) {
+		lp1_cmd = DSI_CMD_SET_LP1_5NIT;
+	} else if (brightness >= 360 && brightness < 1300) {
+		lp1_cmd = DSI_CMD_SET_LP1_30NIT;
+	} else if (brightness >= 1300) {
+		lp1_cmd = DSI_CMD_SET_LP1_60NIT;
+	}
+	lp1_cmd = nt_pick_cmd(panel, lp1_cmd, DSI_CMD_SET_LP1);
+#endif
+
+	rc = dsi_panel_tx_cmd_set(panel, lp1_cmd);
 	if (rc)
 		DSI_ERR("[%s] failed to send DSI_CMD_SET_LP1 cmd, rc=%d\n",
 		       panel->name, rc);
@@ -5234,6 +5356,10 @@ int dsi_panel_disable(struct dsi_panel *panel)
 	panel->panel_initialized = false;
 	panel->power_mode = SDE_MODE_DPMS_OFF;
 	panel->doze_status = DSI_DOZE_OFF;
+
+#ifdef CONFIG_NOTHING
+	finger_hbm_flag = 0;
+#endif
 
 	mutex_unlock(&panel->panel_lock);
 	return rc;

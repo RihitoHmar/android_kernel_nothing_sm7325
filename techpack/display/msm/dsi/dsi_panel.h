@@ -22,13 +22,42 @@
 #include "msm_drv.h"
 
 #define MAX_BL_LEVEL 4096
+#ifdef CONFIG_NOTHING
 #define HBM_BL_LEVEL 4094
+#endif
 #define MAX_BL_SCALE_LEVEL 1024
 #define MAX_SV_BL_SCALE_LEVEL 65535
 #define DSI_CMD_PPS_SIZE 135
 
 #define DSI_CMD_PPS_HDR_SIZE 7
 #define DSI_MODE_MAX 32
+
+#define COMMAND_LENGTH_1_BYTE_SEND	44
+#define COMMAND_LENGTH_2_BYTE_SEND	49
+#define COMMAND_LENGTH_GET_VALUE	44
+
+enum dsi_cmd_sfm_set_type {
+	DSI_CMD_SET_FRAME = 0,
+	DSI_CMD_DISABLE_SKIP_FRAME_MODE,
+	DSI_CMD_GET_REG2F,
+	DSI_CMD_GET_REG6D,
+	DSI_CMD_TE_NOTFOLLOW_SOURCE,
+	DSI_CMD_TE_FOLLOW_SOURCE,
+	DSI_CMD_30HZ_DIMMING,
+	DSI_CMD_10HZ_DIMMING,
+	DSI_CMD_1HZ_DIMMING,
+	DSI_CMD_60HZ_NODIMMING,
+	DSI_CMD_30HZ_NODIMMING,
+	DSI_CMD_24HZ_NODIMMING,
+	DSI_CMD_10HZ_NODIMMING,
+	DSI_CMD_1HZ_NODIMMING,
+	DSI_CMD_SFM_MAX
+};
+
+struct dsi_display_refresh_rate_cmd_set {
+	char *cmds;
+	u32 count;
+};
 
 /*
  * Defining custom dsi msg flag,
@@ -295,6 +324,8 @@ struct dsi_panel {
 
 	struct dsi_panel_ops panel_ops;
 
+	struct dsi_display_refresh_rate_cmd_set nt_cmd_sets[DSI_CMD_SFM_MAX];
+
 #ifdef CONFIG_DRM_SDE_EXPO
 	bool dimlayer_exposure;
 #endif
@@ -456,4 +487,11 @@ u8 dsi_panel_get_fod_dim_alpha(struct dsi_panel *panel);
 #endif
 
 void dsi_set_backlight_control(struct dsi_panel *panel);
+
+#ifdef CONFIG_NOTHING
+int nt_is_panel_detected(void);
+int nt_display_parse_switch_cmds(struct dsi_panel *panel);
+void nt_display_free_switch_cmds(struct dsi_panel *panel);
+#endif
+
 #endif /* _DSI_PANEL_H_ */
