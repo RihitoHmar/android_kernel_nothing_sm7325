@@ -671,6 +671,9 @@ static void sched_debug_header(struct seq_file *m)
 #define PN(x) \
 	SEQ_printf(m, "  .%-40s: %Ld.%06ld\n", #x, SPLIT_NS(x))
 	PN(sysctl_sched_base_slice);
+#ifdef CONFIG_SCHED_BORE
+	PN(sysctl_sched_min_base_slice);
+#endif /* CONFIG_SCHED_BORE */
 	PN(sysctl_sched_idle_min_granularity);
 #undef PN
 #undef P
@@ -882,6 +885,9 @@ void proc_sched_show_task(struct task_struct *p, struct pid_namespace *ns,
 	__PS("nr_involuntary_switches", p->nivcsw);
 
 	P(se.load.weight);
+#ifdef CONFIG_SCHED_BORE
+	P(bore.score);
+#endif /* CONFIG_SCHED_BORE */
 #ifdef CONFIG_SMP
 	P(se.avg.load_sum);
 	P(se.avg.runnable_sum);
