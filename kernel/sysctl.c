@@ -366,7 +366,11 @@ static struct ctl_table kern_table[] = {
 		.procname	= "sysctl_sched_base_slice",
 		.data		= &sysctl_sched_base_slice,
 		.maxlen		= sizeof(unsigned int),
+#ifdef CONFIG_SCHED_BORE
+		.mode		= 0444,
+#else
 		.mode		= 0644,
+#endif
 		.proc_handler	= sched_proc_update_handler,
 		.extra1		= &min_sched_base_slice,
 		.extra2		= &max_sched_base_slice,
