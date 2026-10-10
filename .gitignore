@@ -164,3 +164,11 @@ log.txt
 
 # LLM tools
 graphify-out
+
+# build zips
+error.log
+*.zip
+
+# Allow GitHub Actions workflow files
+!.github/
+!.github/**/*

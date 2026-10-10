@@ -203,6 +203,103 @@ VENDOR_RAMDISK_MODULES=(
 	adsp_loader_dlkm.ko
 )
 
+# modules.load for vendor_dlkm (load order matters, keep it as is).
+VENDOR_DLKM_MODULES_LOAD=(
+	adsp_loader_dlkm.ko
+	apr_dlkm.ko
+	bolero_cdc_dlkm.ko
+	bt_fm_slim.ko
+	btpower.ko
+	e4000.ko
+	fc0011.ko
+	fc0012.ko
+	fc0013.ko
+	fc2580.ko
+	fts_tp.ko
+	goodix_fp.ko
+	hdmi_dlkm.ko
+	hid-aksys.ko
+	it913x.ko
+	llcc_perfmon.ko
+	m88rs6000t.ko
+	machine_dlkm.ko
+	max2165.ko
+	mbhc_dlkm.ko
+	mc44s803.ko
+	msi001.ko
+	mt2060.ko
+	mt2063.ko
+	mt20xx.ko
+	mt2131.ko
+	mt2266.ko
+	mxl301rf.ko
+	mxl5005s.ko
+	mxl5007t.ko
+	native_dlkm.ko
+	pinctrl_lpi_dlkm.ko
+	pinctrl_wcd_dlkm.ko
+	platform_dlkm.ko
+	q6_dlkm.ko
+	q6_notifier_dlkm.ko
+	q6_pdr_dlkm.ko
+	qca_cld3_qca6750.ko
+	qcom_edac.ko
+	qm1d1b0004.ko
+	qm1d1c0042.ko
+	qt1010.ko
+	r820t.ko
+	rdbg.ko
+	rmnet_core.ko
+	rmnet_ctl.ko
+	rmnet_offload.ko
+	rmnet_shs.ko
+	rx_macro_dlkm.ko
+	si2157.ko
+	slimbus.ko
+	slimbus-ngd.ko
+	snd_event_dlkm.ko
+	stub_dlkm.ko
+	swr_ctrl_dlkm.ko
+	swr_dlkm.ko
+	swr_dmic_dlkm.ko
+	swr_haptics_dlkm.ko
+	tda18212.ko
+	tda18218.ko
+	tda18250.ko
+	tda9887.ko
+	tea5761.ko
+	tea5767.ko
+	tfa98xx_dlkm.ko
+	tua9001.ko
+	tuner-simple.ko
+	tuner-types.ko
+	tuner-xc2028.ko
+	tx_macro_dlkm.ko
+	va_macro_dlkm.ko
+	wcd938x_dlkm.ko
+	wcd938x_slave_dlkm.ko
+	wcd9xxx_dlkm.ko
+	wcd_core_dlkm.ko
+	wsa883x_dlkm.ko
+	wsa_macro_dlkm.ko
+	xc4000.ko
+	xc5000.ko
+)
+
+# modules.load.recovery (also used as modules.load for the vendor_ramdisk fragment).
+# Same list as VENDOR_RAMDISK_MODULES, so there is a single source of truth.
+VENDOR_RAMDISK_MODULES_LOAD=("${VENDOR_RAMDISK_MODULES[@]}")
+
+# Set PF_RD=0 to skip shipping modules.load.recovery in the zip.
+PF_RD="${PF_RD:-1}"
+
+# depmod based vendor_dlkm / vendor_ramdisk packaging directories.
+DLKM_DEPMOD_DIR="${OUT_DIR}/vendor_dlkm_depmod"
+VNDR_DEPMOD_DIR="${OUT_DIR}/vendor_ramdisk_depmod"
+DEPMOD_DIR="lib/modules/0.0"
+DLKM_MODULES_DIR_FULL="${DLKM_DEPMOD_DIR}/${DEPMOD_DIR}/vendor/lib/modules"
+VNDR_MODULES_DIR_FULL="${VNDR_DEPMOD_DIR}/${DEPMOD_DIR}/lib/modules"
+
 # vendor_dlkm blocklisted modules setup.
 BLOCKLIST_MODULES=(hlcan slcan can327 8188eu 88XXau 8814au)
 
@@ -846,6 +943,121 @@ pack_modules() {
 	echo -e "\n\e[1;32m[✓] Created vendor_dlkm.img! \e[0m"
 }
 
+# A sub-function to copy modules (in the given order) into a directory and write the modules.load file.
+# usage: _stage_modules <dest dir> <modules.load path> <module>...
+_stage_modules() {
+	local dest="${1}" load="${2}" m
+	shift 2
+	: >"${load}" || return 1
+	for m in "$@"; do
+		if [ -n "${MOD_INDEX[${m}]:-}" ]; then
+			cp -p "${MOD_INDEX[${m}]}" "${dest}"/ || return 1
+			echo "${m}" >>"${load}"
+		else
+			echo -e "  \e[1;35m~ ${m} was not built, skipping\e[0m"
+		fi
+	done
+}
+
+# A sub-function to generate AOSP-compatible vendor_ramdisk fragment and vendor_dlkm modules.
+# Only runs when CONFIG_MODULES=y.
+_depmod() {
+	local MI="${OUT_DIR}/modules_inst" ko file
+	declare -A MOD_INDEX=()
+
+	if ! grep -q '^CONFIG_MODULES=y$' "${OUT_DIR}/.config" 2>/dev/null; then
+		echo -e "\n\e[1;35m[!] CONFIG_MODULES is not set, skipping depmod packaging.\e[0m"
+		return 0
+	fi
+	[ -d "${MI}" ] || abort "${MI} not found! Run 'mod' first."
+
+	for t in depmod cpio lz4 xz tar; do
+		hash "${t}" 2>/dev/null || abort "${t} is not installed (needed for module packing)!"
+	done
+
+	if [[ ${TGI} == "1" ]]; then
+		tg "*Generating AOSP-compatible archives for modules!*"
+	fi
+
+	# Index every built module by file name.
+	while IFS= read -r -d '' ko; do
+		MOD_INDEX["$(basename "${ko}")"]="${ko}"
+	done < <(find "${MI}" -type f -name '*.ko' -print0)
+
+	rm -rf "${DLKM_DEPMOD_DIR}" "${VNDR_DEPMOD_DIR}"
+	mkdir -p "${DLKM_MODULES_DIR_FULL}" "${VNDR_MODULES_DIR_FULL}" "${ZIP_DIR}/config" "${ZIP_DIR}/modules" ||
+		abort "Failed to create module packing directories!"
+
+	echo -e "\n\e[1;93m[*] Copying modules by following modules.load! \e[0m"
+	_stage_modules "${DLKM_MODULES_DIR_FULL}" "${DLKM_MODULES_DIR_FULL}/modules.load" "${VENDOR_DLKM_MODULES_LOAD[@]}" ||
+		abort "Failed to stage vendor_dlkm modules!"
+	_stage_modules "${VNDR_MODULES_DIR_FULL}" "${VNDR_MODULES_DIR_FULL}/modules.load" "${VENDOR_RAMDISK_MODULES_LOAD[@]}" ||
+		abort "Failed to stage vendor_ramdisk modules!"
+	echo -e "\n\e[1;32m[✓] Copied modules by following modules.load! \e[0m"
+
+	echo -e "\n\e[1;93m[*] Generating fs_config and file_contexts for vendor_dlkm modules! \e[0m"
+	cat <<EOF >"${ZIP_DIR}"/config/vendor_dlkm_fs_config || abort "Failed to generate vendor_dlkm_fs_config!"
+/ 0 0 0755
+vendor_dlkm/ 0 0 0755
+vendor_dlkm/lost+found 0 0 0755
+vendor_dlkm/etc 0 0 0755
+vendor_dlkm/etc/NOTICE.xml.gz 0 0 0644
+vendor_dlkm/etc/build.prop 0 0 0644
+vendor_dlkm/etc/fs_config_dirs 0 0 0644
+vendor_dlkm/etc/fs_config_files 0 0 0644
+vendor_dlkm/lib 0 0 0755
+vendor_dlkm/lib/modules 0 0 0755
+EOF
+	cat <<EOF >"${ZIP_DIR}"/config/vendor_dlkm_file_contexts || abort "Failed to generate vendor_dlkm_file_contexts!"
+/ u:object_r:vendor_file:s0
+/vendor_dlkm(/.*)? u:object_r:vendor_file:s0
+/vendor_dlkm/etc(/.*)? u:object_r:vendor_configs_file:s0
+EOF
+	echo -e "\n\e[1;32m[✓] Generated fs_config and file_contexts for vendor_dlkm modules! \e[0m"
+
+	echo -e "\n\e[1;93m[*] Performing depmod and creating a XZ-compressed tarball for vendor_dlkm modules! \e[0m"
+	depmod -b "${DLKM_DEPMOD_DIR}" 0.0 || abort "Failed to run depmod for vendor_dlkm modules!"
+	cp -p "${DLKM_DEPMOD_DIR}/${DEPMOD_DIR}"/modules.{alias,dep,softdep} "${DLKM_MODULES_DIR_FULL}"/ ||
+		abort "Failed to copy modules.* configurations for vendor_dlkm modules!"
+	# Append modules and modules.* configuration files to vendor_dlkm_fs_config.
+	for file in "${DLKM_MODULES_DIR_FULL}"/*; do
+		echo "vendor_dlkm/lib/modules/$(basename "${file}") 0 0 0644" >>"${ZIP_DIR}"/config/vendor_dlkm_fs_config ||
+			abort "Failed to append modules configurations to vendor_dlkm_fs_config!"
+	done
+	sed -i -e 's|\([^: ]*lib/modules/[^: ]*\)|/\1|g' "${DLKM_MODULES_DIR_FULL}"/modules.dep ||
+		abort "Failed to fix module paths in modules.dep for vendor_dlkm modules!"
+	(
+		set -o pipefail
+		tar -cpf - -C "${DLKM_DEPMOD_DIR}/${DEPMOD_DIR}/vendor" lib/ | xz -9e -T0 >"${DIST_DIR}/dlkm.tar.xz"
+	) || abort "Failed to create a XZ-compressed tarball for vendor_dlkm modules!"
+	echo -e "\n\e[1;32m[✓] Performed depmod and created a XZ-compressed tarball for vendor_dlkm modules! \e[0m"
+
+	echo -e "\n\e[1;93m[*] Performing depmod and creating a LZ4-compressed CPIO archive for vendor_ramdisk modules! \e[0m"
+	depmod -b "${VNDR_DEPMOD_DIR}" 0.0 || abort "Failed to run depmod for vendor_ramdisk modules!"
+	cp -p "${VNDR_DEPMOD_DIR}/${DEPMOD_DIR}"/modules.{alias,dep,softdep} "${VNDR_MODULES_DIR_FULL}"/ ||
+		abort "Failed to copy modules.* configurations for vendor_ramdisk modules!"
+	sed -i -e 's|\([^: ]*lib/modules/[^: ]*\)|/\1|g' "${VNDR_MODULES_DIR_FULL}"/modules.dep ||
+		abort "Failed to fix module paths in modules.dep for vendor_ramdisk modules!"
+	(
+		set -o pipefail
+		cd "${VNDR_DEPMOD_DIR}/${DEPMOD_DIR}" &&
+			find lib | sort | cpio -o -H newc --quiet | lz4 -l -12 --favor-decSpeed >"${DIST_DIR}/dlkm.cpio.lz4"
+	) || abort "Failed to create a LZ4-compressed CPIO archive for vendor_ramdisk modules!"
+	echo -e "\n\e[1;32m[✓] Performed depmod and created a LZ4-compressed CPIO archive for vendor_ramdisk modules! \e[0m"
+
+	cp -p "${DIST_DIR}"/dlkm.cpio.lz4 "${ZIP_DIR}"/modules/ ||
+		abort "Failed to copy the vendor_ramdisk fragment to the AnyKernel3 directory!"
+	cp -p "${DIST_DIR}"/dlkm.tar.xz "${ZIP_DIR}"/modules/ ||
+		abort "Failed to copy the vendor_dlkm tarball to the AnyKernel3 directory!"
+
+	if [[ ${PF_RD} == "1" ]]; then
+		echo -e "\n\e[1;93m[*] Installing modules.load.recovery to the AnyKernel3 directory! \e[0m"
+		printf '%s\n' "${VENDOR_RAMDISK_MODULES_LOAD[@]}" >"${ZIP_DIR}"/config/modules.load.recovery ||
+			abort "Failed to install modules.load.recovery!"
+		echo -e "\n\e[1;32m[✓] Installed modules.load.recovery! \e[0m"
+	fi
+}
+
 # A function to build an AnyKernel3 zip.
 mkzip() {
 	if [[ ${TGI} == "1" ]]; then
@@ -871,10 +1083,12 @@ mkzip() {
 			hash "${t}" 2>/dev/null || abort "${t} is not installed (needed for vendor_dlkm.img)!"
 		done
 		pack_modules
+		_depmod
 	else
 		echo -e "\n\e[1;35m[!] CONFIG_MODULES is not set, skipping all module logic.\e[0m"
 		rm -rf "${ZIP_DIR}/vendor_dlkm" "${ZIP_DIR}/vendor_ramdisk" "${ZIP_DIR}/ramdisk"
 		rm -f "${ZIP_DIR}/vendor_dlkm.img"
+		rm -rf "${ZIP_DIR}/modules" "${ZIP_DIR}/config/vendor_dlkm_fs_config" "${ZIP_DIR}/config/vendor_dlkm_file_contexts" "${ZIP_DIR}/config/modules.load.recovery"
 	fi
 
 	cp "${OUT_DIR}/.config" "${ZIP_DIR}/defconfig" 2>/dev/null
@@ -921,117 +1135,114 @@ tg_html() {
 }
 
 # A function to generate a changelog and send it via Telegram.
+# Covers the last CHANGELOG_DAYS days (default 5) and is sent as ONE message.
+#
+# One header ("Changelog"), then a flat bullet list:
+#   1. EVERY merge: real merge commits plus any commit whose message says "merge"
+#   2. For each top-level folder that changed (drivers/, fs/, net/, techpack/ ...) the
+#      latest CHANGELOG_PER_FOLDER (default 4) commits that touched it. A commit that
+#      touches several folders is filed under the one it changed the most.
+#      Busiest folders come first, at most CHANGELOG_MAX_FOLDERS (default 8).
+#
+# Tunables (env):
+#   CHANGELOG_DAYS=5   CHANGELOG_HEADER="Changelog"   CHANGELOG_TITLE="Nothing Phone 1 Kernel"
+#   CHANGELOG_PER_FOLDER=4   CHANGELOG_MAX_FOLDERS=8   CHANGELOG_DEPTH=1 (2 = drivers/usb, ...)
+#   CHANGELOG_N_MERGES=0 (0 = all)   CHANGELOG_HASH=1 (0 = hide the commit links)
+#   CHANGELOG_MERGE=<regex> on the lowercased subject (default: the word "merge")
 mkchangelog() {
 	local days="${CHANGELOG_DAYS:-5}" header="${CHANGELOG_HEADER:-Changelog}"
 	local title="${CHANGELOG_TITLE:-Nothing Phone 1 Kernel}"
-	local n_merges="${CHANGELOG_N_MERGES:-0}" n_backport="${CHANGELOG_N_BACKPORT:-6}"
-	local n_techpack="${CHANGELOG_N_TECHPACK:-5}" n_drivers="${CHANGELOG_N_DRIVERS:-4}"
-	local hashes="${CHANGELOG_HASH:-1}" techpack="${CHANGELOG_TECHPACK-^techpack}"
-	local mergere ignore kw sec raw recs="" h p s msg plain v
+	local per="${CHANGELOG_PER_FOLDER:-4}" maxf="${CHANGELOG_MAX_FOLDERS:-8}"
+	local depth="${CHANGELOG_DEPTH:-1}" n_merges="${CHANGELOG_N_MERGES:-0}"
+	local hashes="${CHANGELOG_HASH:-1}" mergere msg plain v
 
 	if [ -z "${CHANGELOG_MERGE+x}" ]; then
 		mergere='(^|[^a-z])merge[sd]?([^a-z]|$)'
 	else mergere="${CHANGELOG_MERGE}"; fi
-	if [ -z "${CHANGELOG_IGNORE+x}" ]; then
-		ignore='defconfig|^documentation|^treewide|gen_headers|typo|whitespace|indentation|kconfig|dts'
-	else ignore="${CHANGELOG_IGNORE}"; fi
-	if [ -z "${CHANGELOG_KEYWORDS+x}" ]; then
-		kw='import|backport|introduce|add support|support for|implement|integrate|upstream|port |upgrade|rework|rewrite|update .* to v?[0-9]'
-	else kw="${CHANGELOG_KEYWORDS}"; fi
-	if [ -z "${CHANGELOG_SECURITY+x}" ]; then
-		sec='cve-|use-after-free|uaf|overflow|underflow|out-of-bounds|memory leak|panic|deadlock'
-	else sec="${CHANGELOG_SECURITY}"; fi
 
 	[[ ${days} =~ ^[0-9]+$ ]] || days=5
-	for v in n_merges n_backport n_techpack n_drivers; do
+	for v in per maxf depth n_merges; do
 		[[ ${!v} =~ ^[0-9]+$ ]] || printf -v "${v}" '%s' 4
 	done
+	[ "${per}" -ge 1 ] || per=4
+	[ "${depth}" -ge 1 ] || depth=1
 	[ "${hashes}" = "0" ] || hashes=1
 	plain="${DIST_DIR}/changelog.txt"
 
-	raw=$(git log --first-parent --since="${days} days ago" --pretty=format:'%h%x1f%p%x1f%s' 2>/dev/null)
-	if [ -z "${raw}" ]; then
+	if [ -z "$(git log -1 --since="${days} days ago" --pretty=%h 2>/dev/null)" ]; then
 		echo -e "\n\e[1;35m[!] No commits in the last ${days} days, skipping changelog.\e[0m"
 		return 0
 	fi
 
-	while IFS=$'\x1f' read -r h p s; do
-		if [[ ${p} == *" "* ]]; then
-			recs+="M"$'\t'"${h}"$'\t'"${s}"$'\n'
-		else
-			recs+="C"$'\t'"${h}"$'\t'"${s}"$'\n'
-		fi
-	done <<<"${raw}"
-
-	msg=$(printf '%s' "${recs}" | awk -F'\t' \
-		-v repo="${REPO_URL:-}" -v hashes="${hashes}" -v tp="${techpack}" -v mre="${mergere}" \
-		-v nmerge="${n_merges}" -v nb="${n_backport}" -v nt="${n_techpack}" -v nd="${n_drivers}" \
-		-v ignore="${ignore}" -v kw="${kw}" -v sec="${sec}" \
-		-v h1="${header}" \
-		-v h2="${title} - $(date -u +%d/%m/%Y)" \
+	msg=$({
+		# real merge commits (first-parent keeps a merged-in branch from flooding the list)
+		git log --first-parent --since="${days} days ago" --pretty=format:'!F!%x09%h%x09%p%x09%s' 2>/dev/null
+		echo
+		# every other commit with the files it touched
+		git log --no-merges --since="${days} days ago" --name-only --pretty=format:'@%h%x1f%p%x1f%s' 2>/dev/null
+	} | awk -F'\t' \
+		-v repo="${REPO_URL:-}" -v hashes="${hashes}" -v mre="${mergere}" \
+		-v per="${per}" -v maxf="${maxf}" -v depth="${depth}" -v nmerge="${n_merges}" \
+		-v h1="${header}" -v h2="${title} - $(date -u +%d/%m/%Y)" \
 		-v plainfile="${plain}" -v lim=3800 '
 		function esc(s) { gsub(/&/, "\\&amp;", s); gsub(/</, "\\&lt;", s); gsub(/>/, "\\&gt;", s); return s }
 		function cap1(s) { return toupper(substr(s, 1, 1)) substr(s, 2) }
 		function clip(s, n) { return (length(s) > n) ? substr(s, 1, n - 3) "..." : s }
 		function lnk(x) { return (repo != "") ? "<a href=\"" repo "/commit/" x "\">" x "</a>" : "<code>" x "</code>" }
-		function keep(key, sc, hash, text,   n, i, ts, th, tt) {
-			n = ne[key]
-			if (n < nlim[key]) { n++; ne[key] = n }
-			else if (n == 0 || sc <= es[key, n]) return
-			es[key, n] = sc; eh[key, n] = hash; et[key, n] = text
-			for (i = n; i > 1 && es[key, i] > es[key, i - 1]; i--) {
-				ts = es[key, i]; th = eh[key, i]; tt = et[key, i]
-				es[key, i] = es[key, i - 1]; eh[key, i] = eh[key, i - 1]; et[key, i] = et[key, i - 1]
-				es[key, i - 1] = ts; eh[key, i - 1] = th; et[key, i - 1] = tt
-			}
+		function ismerge(s) { return (mre != "" && tolower(s) ~ mre) }
+		function addmerge(h, s) {
+			if (h in seen) return
+			seen[h] = 1; nm++; mh[nm] = h; mt[nm] = cap1(clip(s, 110))
 		}
-		function addline(hash, text) {
+		# File the commit under the folder it touched the most, keep the newest `per`.
+		function finish(   d, best, bc) {
+			if (hash == "") return
+			if (par != "") {
+				if (ismerge(subj)) addmerge(hash, subj)
+				else {
+					best = ""; bc = 0
+					for (d in fc) if (fc[d] > bc || (fc[d] == bc && d < best)) { best = d; bc = fc[d] }
+					if (best == "") best = "(root)"
+					if (!(best in cnt)) { nd++; dn[nd] = best }
+					cnt[best]++
+					if (cnt[best] <= per) { ne[best]++; eh[best, ne[best]] = hash; et[best, ne[best]] = cap1(clip(subj, 90)) }
+				}
+			}
+			split("", fc); hash = ""
+		}
+		function addline(hash, text,   pl, hl) {
 			pl = "• " ((hashes) ? hash " " : "") text
 			if (vlen + 1 + length(pl) > lim) return 0
 			hl = "• " ((hashes) ? lnk(hash) " " : "") esc(text)
 			msg = msg "\n" hl; plain = plain "\n" pl; vlen += 1 + length(pl); shown++
 			return 1
 		}
-		BEGIN {
-			nlim["B"] = nb; nlim["T"] = nt; nlim["D"] = nd
-			split("BACKPORT UPSTREAM FROMGIT FROMLIST ANDROID", ta, " ")
-			for (i = 1; i <= 5; i++) tagidx[ta[i]] = i
-		}
-		$1 == "M" { nm++; mh[nm] = $2; mt[nm] = cap1(clip($3, 110)); next }
-		$1 == "C" {
-			hash = $2; subj = $3; tag = ""
-			while (match(subj, /^[A-Za-z-]+:[ ]+/)) {
-				t = toupper(substr(subj, 1, index(subj, ":") - 1))
-				if (t in tagidx) { if (tag == "") tag = t; subj = substr(subj, RLENGTH + 1) }
-				else break
-			}
-			if (mre != "" && tolower(subj) ~ mre) { nm++; mh[nm] = hash; mt[nm] = cap1(clip(subj, 110)); next }
-			grp = ""
-			if (tag == "") {
-				if (match(subj, /^[^:][^:]*:[ ]+/) && index(subj, ":") <= 31) {
-					grp = substr(subj, 1, index(subj, ":") - 1); subj = substr(subj, RLENGTH + 1)
-				} else grp = "Other"
-			}
-			low = tolower(grp " " subj)
-			if (ignore != "" && low ~ ignore) next
-			sc = 0
-			if (sec != "" && low ~ sec) sc = 3
-			else if (kw != "" && low ~ kw) sc = 1
-			if (tag != "") { sc += 1; key = (tag == "BACKPORT") ? "B" : "D" }
-			else if (tp != "" && tolower(grp) ~ tp) key = "T"
-			else { if (sc == 0) next; key = "D" }
-			keep(key, sc, hash, cap1(clip(subj, 90)))
+		$1 == "!F!" { if (index($3, " ") || ismerge($4)) addmerge($2, $4); next }
+		/^@/ { finish(); split(substr($0, 2), a, "\037"); hash = a[1]; par = a[2]; subj = a[3]; next }
+		NF == 0 { next }
+		hash != "" {
+			n = split($0, parts, "/")
+			d = (n == 1) ? "(root)" : parts[1]
+			for (i = 2; i <= depth && i < n; i++) d = d "/" parts[i]
+			fc[d]++
 			next
 		}
 		END {
+			finish()
 			msg = "<b>" esc(h1) "</b>\n" esc(h2) "\n"
 			plain = h1 "\n" h2 "\n"; vlen = length(plain); shown = 0; full = 0
 
 			for (i = 1; i <= nm && (nmerge == 0 || i <= nmerge) && !full; i++)
 				if (!addline(mh[i], mt[i])) full = 1
-			split("B T D", order, " ")
-			for (o = 1; o <= 3 && !full; o++) {
-				k = order[o]
+
+			for (f = 1; f <= maxf && !full; f++) {      # busiest folders first
+				best = 0
+				for (i = 1; i <= nd; i++) {
+					if (used[i]) continue
+					if (best == 0 || cnt[dn[i]] > cnt[dn[best]]) best = i
+				}
+				if (best == 0) break
+				used[best] = 1; k = dn[best]
 				for (j = 1; j <= ne[k] && !full; j++)
 					if (!addline(eh[k, j], et[k, j])) full = 1
 			}
@@ -1106,8 +1317,7 @@ example: bash $0 --lto=thin
 
 env: COMPILER=clang|slim|xclang|gcc  SLIM_LLVM_VERSION  USE_CCACHE=1  BUILD_TAG  RELEASE=1  CI=1
      SEND_CHANGELOG=1  CHANGELOG_DAYS=5  CHANGELOG_HEADER  CHANGELOG_TITLE  CHANGELOG_HASH=1
-     CHANGELOG_N_MERGES=0  CHANGELOG_N_BACKPORT=6  CHANGELOG_N_TECHPACK=5  CHANGELOG_N_DRIVERS=4
-     CHANGELOG_TECHPACK  CHANGELOG_MERGE  CHANGELOG_IGNORE  CHANGELOG_KEYWORDS  CHANGELOG_SECURITY
+     CHANGELOG_PER_FOLDER=4  CHANGELOG_MAX_FOLDERS=8  CHANGELOG_DEPTH=1  CHANGELOG_N_MERGES=0  CHANGELOG_MERGE
      TOKEN/CHATID (or TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID)  AK3_URL  AK3_BRANCH  TC_DIR
      KBUILD_BUILD_USER  KBUILD_BUILD_HOST  AUTO_BUILD_IDENTITY=1 (commit hash / branch)
 \e[0m"
