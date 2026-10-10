@@ -146,13 +146,11 @@ x509.genkey
 # Clang's compilation database file
 /compile_commands.json
 
+# generated defconfigs
+arch/*/configs/vendor/*_defconfig
+
 # vendor device tree directories
 arch/arm/boot/dts/vendor
-
-#
-#Ignoring Android.bp link file
-#
-Android.bp
 
 # build scripts
 /build-scripts
@@ -163,3 +161,14 @@ Android.bp
 
 # build log
 log.txt
+
+# LLM tools
+graphify-out
+
+# build zips
+error.log
+*.zip
+
+# Allow GitHub Actions workflow files
+!.github/
+!.github/**/*

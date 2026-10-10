@@ -1,0 +1,153 @@
+name: Neutrino Clang
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Branch to build from'
+        required: true
+        default: 'Staging-1'
+        type: string
+      compiler:
+        description: 'Compiler to use'
+        required: true
+        default: 'eva_gcc'
+        type: choice
+        options:
+          - eva_gcc
+          - neutron_clang
+          - slim_llvm
+      enable_kernelsu_next:
+        description: 'Enable KernelSU?'
+        required: true
+        default: 'no'
+        type: choice
+        options:
+          - 'yes'
+          - 'no'
+      enable_basebandguard:
+        description: 'Enable Baseband-guard?'
+        required: true
+        default: 'no'
+        type: choice
+        options:
+          - 'yes'
+          - 'no'
+      enable_nomount:
+        description: 'Enable NoMount?'
+        required: true
+        default: 'no'
+        type: choice
+        options:
+          - 'yes'
+          - 'no'
+      enable_encore_fas:
+        description: 'Enable Encore FAS?'
+        required: true
+        default: 'no'
+        type: choice
+        options:
+          - 'yes'
+          - 'no'
+      defconfig:
+        description: 'Defconfig filename (used for KernelSU CONFIG_KSU / Baseband-guard CONFIG_BBG injection)'
+        required: true
+        default: 'vendor/lahaina-qgki_defconfig'
+        type: string
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.branch }}
+
+      - name: Install Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential zstd flex gnupg gperf ccache \
+            lz4 libsdl1.2-dev libxml2-dev libxml2-utils pngcrush \
+            schedtool squashfs-tools xsltproc zlib1g-dev libncurses5-dev libelf-dev \
+            bzip2 git gcc g++ libssl-dev openssl python3-pip \
+            cpio binutils zip unzip curl device-tree-compiler e2fsprogs \
+            default-jre openjdk-21-jdk
+          dtc --version
+          command -v mke2fs keytool jarsigner
+
+      - name: Setup KernelSU (if enabled)
+        if: ${{ github.event.inputs.enable_kernelsu_next == 'yes' }}
+        run: |
+          echo "Enabling KernelSU..."
+          curl -LSs "https://raw.githubusercontent.com/Willay24/KernelSU/master/kernel/setup.sh" | bash -s master-susfs
+
+          DEFCONFIG_PATH="arch/arm64/configs/${{ github.event.inputs.defconfig }}"
+          if [ -f "$DEFCONFIG_PATH" ]; then
+            echo "Adding CONFIG_KSU=y to defconfig"
+            echo -e "\n# KernelSU\nCONFIG_KSU=y" >> "$DEFCONFIG_PATH"
+          else
+            echo "Defconfig not found at $DEFCONFIG_PATH, skipping CONFIG_KSU injection"
+          fi
+
+      - name: Setup nomount (if enabled)
+        if: ${{ github.event.inputs.enable_nomount == 'yes' }}
+        run: |
+          echo "Enabling NoMount..."
+          curl -LSs "https://raw.githubusercontent.com/Willay24/nomount/dev/kernel/setup.sh" | bash -s dev
+          echo "nomount (dev) setup complete"
+
+      - name: Setup Encore FAS (if enabled)
+        if: ${{ github.event.inputs.enable_encore_fas == 'yes' }}
+        run: |
+          echo "Enabling Encore FAS..."
+          curl https://raw.githubusercontent.com/rem01project/encore_fas/refs/heads/main/kernel/scripts/setup.sh | bash
+
+      - name: Setup Baseband-guard (if enabled)
+        if: ${{ github.event.inputs.enable_basebandguard == 'yes' }}
+        run: |
+          set -e
+          DEFCONFIG_PATH="arch/arm64/configs/${{ github.event.inputs.defconfig }}"
+          echo "Integrating Baseband-guard LSM..."
+          wget -O- https://github.com/vc-teahouse/Baseband-guard/raw/main/setup.sh | bash
+          if [ -f "$DEFCONFIG_PATH" ]; then
+            echo "Injecting CONFIG_BBG=y into defconfig ($DEFCONFIG_PATH)"
+            echo -e "\n# Baseband-guard\nCONFIG_BBG=y" >> "$DEFCONFIG_PATH"
+          else
+            echo "Defconfig not found at $DEFCONFIG_PATH, skipping CONFIG_BBG injection"
+          fi
+          if [ -f "security/Kconfig" ]; then
+            echo "Patching security/Kconfig LSM default list..."
+            sed -i '/^config LSM$/,/^help$/{ /^[[:space:]]*default/ { /baseband_guard/! s/selinux/selinux,baseband_guard/ } }' security/Kconfig
+            echo "security/Kconfig patched (baseband_guard added to LSM default list)"
+          else
+            echo "security/Kconfig not found, skipping LSM default patch"
+          fi
+
+      - name: Make build.sh executable
+        run: chmod +x build.sh
+
+      - name: Run build.sh
+        env:
+          COMPILER_CHOICE: ${{ github.event.inputs.compiler == 'slim_llvm' && '3' || (github.event.inputs.compiler == 'neutron_clang' && '2' || '1') }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: ./build.sh
+
+      - name: Copy built artifacts into accessible directory
+        run: |
+          mkdir -p artifacts
+          OUT_PARENT_DIR="$(dirname $GITHUB_WORKSPACE)"
+
+          if [ -d "$OUT_PARENT_DIR/SPACEWAR_OUT/AnyKernel3" ]; then
+            cp "$OUT_PARENT_DIR/SPACEWAR_OUT/AnyKernel3/"*.zip artifacts/ || true
+          elif [ -d "$GITHUB_WORKSPACE/SPACEWAR_OUT/AnyKernel3" ]; then
+            cp "$GITHUB_WORKSPACE/SPACEWAR_OUT/AnyKernel3/"*.zip artifacts/ || true
+          fi
+
+      - name: Upload ZIP files as artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: compiled-kernel
+          path: artifacts/*.zip
