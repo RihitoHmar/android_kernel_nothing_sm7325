@@ -5,5 +5,6 @@
 			3500000 3000000 2650000 2200000 1800000 1400000
 			1000000 600000 300000 0>;
 	qcom,display-panels = <&dsi_rm692e5_visionox_amoled_120hz_cmd
-			       &dsi_r66451_amoled_144hz_video_cphy>;
+			       &dsi_r66451_amoled_144hz_video_cphy
+			       &dsi_nt37705_visionox_amoled_120hz_cmd>;
 };

@@ -38,7 +38,7 @@
 		qcom,mdss-dsi-te-using-te-pin;
 		qcom,fod-dim-lut = <
 		/* brightness, alpha */
-			0	255
+			0	248
 			14	248
 			28	241
 			41	235
@@ -88,8 +88,8 @@
 
 				qcom,mdss-dsi-timing-switch-command = [
 						15 01 00 00 00 00 02 FE 40
-						15 01 00 00 00 00 02 BD 07
-						15 01 00 00 11 00 02 FE 00
+						15 01 00 00 11 00 02 BD 07
+						15 01 00 00 00 00 02 FE 00
 				];
 
 				qcom,mdss-dsi-on-command = [
@@ -237,8 +237,8 @@
 
 				qcom,mdss-dsi-timing-switch-command = [
 						15 01 00 00 00 00 02 FE 40
-						15 01 00 00 00 00 02 BD 06
-						15 01 00 00 17 00 02 FE 00
+						15 01 00 00 17 00 02 BD 06
+						15 01 00 00 00 00 02 FE 00
 				];
 
 				qcom,mdss-dsi-on-command = [
@@ -386,8 +386,8 @@
 
 				qcom,mdss-dsi-timing-switch-command = [
 						15 01 00 00 00 00 02 FE 40
-						15 01 00 00 00 00 02 BD 00
-						15 01 00 00 22 00 02 FE 00
+						15 01 00 00 22 00 02 BD 00
+						15 01 00 00 00 00 02 FE 00
 				];
 
 				qcom,mdss-dsi-on-command = [

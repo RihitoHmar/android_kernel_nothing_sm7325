@@ -466,9 +466,12 @@ static int get_property_id(struct psy_state *pst,
 		if (pst->map[i] == prop)
 			return i;
 
+	if (prop == POWER_SUPPLY_PROP_SCOPE)
+		return -ENOENT;
+
 	if (pst->psy)
-		pr_err("No property id for property %d in psy %s\n", prop,
-			pst->psy->desc->name);
+		pr_err_ratelimited("No property id for property %d in psy %s\n",
+			prop, pst->psy->desc->name);
 
 	return -ENOENT;
 }

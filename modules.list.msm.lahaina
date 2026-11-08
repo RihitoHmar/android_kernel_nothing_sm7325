@@ -44,3 +44,4 @@ typec.ko
 cqhci.ko
 sdhci-msm.ko
 nothing_bootloader_log.ko
+nothing_writeback_kmsg.ko

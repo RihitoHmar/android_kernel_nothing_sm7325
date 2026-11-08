@@ -57,6 +57,10 @@
 				<&aggre1_noc MASTER_USB3_0 &cnoc2 SLAVE_IPA_CFG>,
 				<&gem_noc MASTER_APPSS_PROC &cnoc2 SLAVE_USB3_0>;
 
+		/* avg/peak (kBps) per path: usb-ddr, usb-ipa, ddr-usb */
+		qcom,interconnect-values-nom = <1000000 1250000  0 2400  0 40000>;
+		qcom,interconnect-values-svs = <240000 700000  0 2400  0 40000>;
+
 		qcom,usb-charger = <&battery_charger>;
 
 		dwc3@a600000 {

@@ -76,7 +76,7 @@ CONFIG_COMPAT=y
 # CONFIG_ARM64_SVE is not set
 CONFIG_RANDOMIZE_BASE=y
 # CONFIG_RANDOMIZE_MODULE_REGION_FULL is not set
-CONFIG_CMDLINE="quiet cgroup_disable=pressure"
+CONFIG_CMDLINE="quiet cgroup_disable=pressure msm_drm.dsi_display0=qcom,mdss_dsi_nt37705_visionox_amoled_120hz_cmd:"
 CONFIG_CMDLINE_EXTEND=y
 # CONFIG_DMI is not set
 CONFIG_BUILD_ARM64_UNCOMPRESSED_KERNEL=y

@@ -2,6 +2,7 @@
 
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/input/input.h>
+#include "display/nothing-spacewar-sde-display.dtsi"
 
 &soc {
 	gpio_keys {
@@ -37,6 +38,7 @@
 	};
 };
 
+/* read by lpm-levels.c to find the panel for deep-idle gating */
 &{/soc/qcom,lpm-levels} {
 	qcom,display-panels = <&dsi_rm692e5_visionox_amoled_120hz_cmd
 			       &dsi_r66451_amoled_144hz_video_cphy
@@ -166,19 +168,17 @@
 		focaltech,display-coords = <0 0 1080 2400>;
 		focaltech,ic-type = <0x3658d488>;
 
-		/* Nothing touch-feature tuning */
-		focaltech,touch-def-array = <3 3 3 3>;
-		focaltech,touch-range-array = <1 2 3 4 5>;
-		focaltech,touch-expert-array = <2 2 2 2
-						3 3 3 3
-						4 4 4 4>;
+		focaltech,touch-def-array   = <2 2 0 0>;
+		focaltech,touch-range-array = <0 15 30 45 60>;
+		focaltech,touch-expert-array = </* 12 u32s, 3 presets x 4 params */>;
 
 		vdd-supply   = <&L3C>;
 		avdd-supply  = <&L3C>;
 		iovdd-supply = <&L8C>;
 
 		panel = <&dsi_rm692e5_visionox_amoled_120hz_cmd
-			 &dsi_r66451_amoled_144hz_video_cphy>;
+			 &dsi_r66451_amoled_144hz_video_cphy
+			 &dsi_nt37705_visionox_amoled_120hz_cmd>;
 
 		pinctrl-names = "pmx_ts_active", "pmx_ts_suspend", "pmx_ts_release";
 		pinctrl-0 = <&ts_active>;
@@ -207,7 +207,8 @@
 		goodix,iovdd-name = "iovdd";
  
 		qcom,display-panels = <&dsi_rm692e5_visionox_amoled_120hz_cmd
-				       &dsi_r66451_amoled_144hz_video_cphy>;
+				       &dsi_r66451_amoled_144hz_video_cphy
+				       &dsi_nt37705_visionox_amoled_120hz_cmd>;
 
  		avdd-supply  = <&L3C>;
 		iovdd-supply = <&L8C>;
@@ -225,6 +226,10 @@
 		fp-gpio-power = <&tlmm 2 0x00>;
 		fp-gpio-irq = <&tlmm 34 0x00>;
 		fp-gpio-reset = <&tlmm 61 0x00>;
+
+		panel = <&dsi_rm692e5_visionox_amoled_120hz_cmd
+			 &dsi_r66451_amoled_144hz_video_cphy
+			 &dsi_nt37705_visionox_amoled_120hz_cmd>;
 		status = "okay";
 	};
 };

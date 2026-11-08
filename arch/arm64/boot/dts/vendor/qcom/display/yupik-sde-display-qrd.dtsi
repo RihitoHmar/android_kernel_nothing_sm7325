@@ -98,6 +98,17 @@
 	qcom,platform-reset-gpio = <&tlmm 44 0>;
 };
 
+&dsi_nt37705_visionox_amoled_120hz_cmd {
+	qcom,panel-supply-entries = <&dsi_panel_pwr_supply_nt37705>;
+	qcom,mdss-dsi-bl-pmic-control-type = "bl_ctrl_dcs";
+	qcom,mdss-dsi-bl-min-level = <10>;
+	qcom,mdss-dsi-bl-max-level = <4080>;
+	qcom,mdss-dsi-bl-hbm-level = <4080>;
+	qcom,mdss-brightness-max-level = <4080>;
+	qcom,mdss-dsi-bl-inverted-dbv;
+	qcom,platform-reset-gpio = <&tlmm 44 0>;
+};
+
 &dsi_sim_vid {
 	qcom,panel-supply-entries = <&dsi_panel_pwr_supply>;
 	qcom,mdss-dsi-bl-pmic-control-type = "bl_ctrl_dcs";
@@ -111,4 +122,46 @@
 	/delete-property/ ibb-supply;
 	qcom,dsi-default-panel = <&dsi_rm692e5_visionox_amoled_120hz_cmd>;
 	qcom,dsi-dummy-panel = <&dsi_r66451_amoled_144hz_video_cphy>;
+};
+
+&qupv3_se13_spi {
+	focaltech@0 {
+		panel = <&dsi_rm692e5_visionox_amoled_120hz_cmd
+			&dsi_r66451_amoled_144hz_video_cphy
+			&dsi_nt37705_visionox_amoled_120hz_cmd>;
+	};
+
+	goodix-berlin@0 {
+		panel = <&dsi_r66451_amoled_144hz_cmd_cphy
+			&dsi_r66451_amoled_144hz_video_cphy
+			&dsi_r66451_amoled_120hz_cmd_cphy
+			&dsi_r66451_amoled_120hz_video_cphy
+			&dsi_r66451_amoled_90hz_cmd_cphy
+			&dsi_rm692e5_visionox_amoled_120hz_cmd
+			&dsi_nt37705_visionox_amoled_120hz_cmd>;
+		qcom,display-panels = <&dsi_rm692e5_visionox_amoled_120hz_cmd
+			&dsi_r66451_amoled_144hz_video_cphy
+			&dsi_nt37705_visionox_amoled_120hz_cmd>;
+	};
+};
+
+&pm8350b_amoled_ecm {
+	status = "disabled";
+	display-panels = <&dsi_r66451_amoled_144hz_cmd_cphy
+			&dsi_r66451_amoled_144hz_video_cphy
+			&dsi_r66451_amoled_120hz_cmd_cphy
+			&dsi_r66451_amoled_120hz_video_cphy
+			&dsi_r66451_amoled_90hz_cmd_cphy>;
+};
+
+&battery_charger {
+	qcom,display-panels = <&dsi_rm692e5_visionox_amoled_120hz_cmd
+			&dsi_r66451_amoled_144hz_video_cphy>;
+};
+
+&qupv3_se14_spi {
+	goodix_fp@0 {
+		panel = <&dsi_rm692e5_visionox_amoled_120hz_cmd
+			&dsi_nt37705_visionox_amoled_120hz_cmd>;
+	};
 };

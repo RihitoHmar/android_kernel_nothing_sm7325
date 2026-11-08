@@ -81,4 +81,37 @@
 			};
 		};
 	};
+
+	pmx_ics_haptic {
+		ics_haptic_active: ics_haptic_active {
+			mux {
+				pins = "gpio<RST>", "gpio<IRQ>";
+				function = "gpio";
+			};
+			config-rst {
+				pins = "gpio<RST>";
+				drive-strength = <2>;
+				bias-disable;
+				output-high;
+			};
+			config-irq {
+				pins = "gpio<IRQ>";
+				drive-strength = <2>;
+				bias-pull-up;
+				input-enable;
+			};
+		};
+
+		ics_haptic_suspend: ics_haptic_suspend {
+			mux {
+				pins = "gpio<RST>", "gpio<IRQ>";
+				function = "gpio";
+			};
+			config {
+				pins = "gpio<RST>", "gpio<IRQ>";
+				drive-strength = <2>;
+				bias-pull-down;
+			};
+		};
+	};
 };
