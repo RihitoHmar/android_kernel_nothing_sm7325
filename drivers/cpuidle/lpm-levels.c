@@ -42,8 +42,9 @@
 #include "lpm-levels.h"
 #include <trace/events/power.h>
 #include <linux/clk.h>
-#ifdef CONFIG_DRM_PANEL
-#include <drm/drm_panel.h>
+#if IS_REACHABLE(CONFIG_QCOM_PANEL_EVENT_NOTIFIER)
+#define LPM_PANEL_NOTIFIER
+#include <linux/soc/qcom/panel_event_notifier.h>
 #endif
 #define CREATE_TRACE_POINTS
 #include <trace/events/trace_msm_low_power.h>
@@ -96,42 +97,93 @@ static void cluster_prepare(struct lpm_cluster *cluster,
 		const struct cpumask *cpu, int child_idx, bool from_idle,
 		int64_t time);
 
-#ifdef CONFIG_DRM_PANEL
+#ifdef LPM_PANEL_NOTIFIER
 static bool sleep_disabled = true;
 module_param_named(sleep_disabled, sleep_disabled, bool, 0444);
 
-static int lpm_drm_panel_notify(struct notifier_block *nb,
-		unsigned long val, void *ptr)
-{
-	struct drm_panel_notifier *evdata = ptr;
-	int *blank = evdata->data;
+static void *lpm_panel_cookie;
 
-	switch (*blank) {
-	case DRM_PANEL_BLANK_UNBLANK:
-		if (val == DRM_PANEL_EARLY_EVENT_BLANK) {
-			sleep_disabled = true;
-			wake_up_all_idle_cpus();
-		}
+static void lpm_set_sleep_disabled(bool disabled)
+{
+	if (sleep_disabled == disabled)
+		return;
+
+	sleep_disabled = disabled;
+	wake_up_all_idle_cpus();
+}
+
+static void lpm_panel_notifier_cb(enum panel_event_notifier_tag tag,
+		struct panel_event_notification *notif, void *pvt_data)
+{
+	if (!notif)
+		return;
+
+	switch (notif->notif_type) {
+	case DRM_PANEL_EVENT_UNBLANK:
+		lpm_set_sleep_disabled(true);
 		break;
-	case DRM_PANEL_BLANK_POWERDOWN:
-	case DRM_PANEL_BLANK_LP:
-		if (val == DRM_PANEL_EARLY_EVENT_BLANK) {
-			sleep_disabled = false;
-			wake_up_all_idle_cpus();
-		}
+	case DRM_PANEL_EVENT_BLANK:
+	case DRM_PANEL_EVENT_BLANK_LP:
+		lpm_set_sleep_disabled(false);
 		break;
 	default:
 		break;
 	}
-
-	return NOTIFY_OK;
 }
 
-static struct notifier_block drm_notifier = {
-	.notifier_call = lpm_drm_panel_notify,
-};
+static int lpm_find_active_panel(struct device_node *np,
+		struct drm_panel **out)
+{
+	struct device_node *pnode;
+	struct drm_panel *panel;
+	int i, count, rc = -ENODEV;
 
-extern struct drm_panel *get_panel(void);
+	*out = NULL;
+
+	count = of_count_phandle_with_args(np, "qcom,display-panels", NULL);
+	if (count <= 0)
+		return 0;
+
+	for (i = 0; i < count; i++) {
+		pnode = of_parse_phandle(np, "qcom,display-panels", i);
+		if (!pnode)
+			continue;
+
+		panel = of_drm_find_panel(pnode);
+		of_node_put(pnode);
+		if (!IS_ERR(panel)) {
+			*out = panel;
+			return 0;
+		}
+		rc = PTR_ERR(panel);
+	}
+
+	return rc;
+}
+
+static void lpm_register_panel_notifier(struct drm_panel *panel)
+{
+	void *cookie;
+
+	if (!panel) {
+		pr_warn("No display panel in DT, leaving deep idle enabled\n");
+		lpm_set_sleep_disabled(false);
+		return;
+	}
+
+	cookie = panel_event_notifier_register(PANEL_EVENT_NOTIFICATION_PRIMARY,
+			PANEL_EVENT_NOTIFIER_CLIENT_LPM, panel,
+			lpm_panel_notifier_cb, NULL);
+	if (IS_ERR(cookie)) {
+		pr_err("Failed to register panel notifier, ret=%ld\n",
+			PTR_ERR(cookie));
+		lpm_set_sleep_disabled(false);
+		return;
+	}
+
+	lpm_panel_cookie = cookie;
+	pr_info("Registered panel event notifier\n");
+}
 #else
 static bool sleep_disabled;
 module_param_named(sleep_disabled, sleep_disabled, bool, 0664);
@@ -1762,17 +1814,12 @@ static int lpm_probe(struct platform_device *pdev)
 	unsigned int cpu;
 	struct hrtimer *cpu_histtimer;
 	struct kobject *module_kobj = NULL;
-#ifdef CONFIG_DRM_PANEL
-	struct drm_panel *active_panel = get_panel();
+#ifdef LPM_PANEL_NOTIFIER
+	struct drm_panel *active_panel;
 
-	if (!active_panel)
-		return -EPROBE_DEFER;
-
-	ret = drm_panel_notifier_register(active_panel, &drm_notifier);
+	ret = lpm_find_active_panel(pdev->dev.of_node, &active_panel);
 	if (ret)
-		pr_err("Failed to register DRM panel notifier, ret=%d\n", ret);
-	else
-		pr_info("Registered DRM panel notifier\n");
+		return ret;
 #endif
 
 	get_online_cpus();
@@ -1835,6 +1882,10 @@ static int lpm_probe(struct platform_device *pdev)
 
 	suspend_set_ops(&lpm_suspend_ops);
 	s2idle_set_ops(&lpm_s2idle_ops);
+
+#ifdef LPM_PANEL_NOTIFIER
+	lpm_register_panel_notifier(active_panel);
+#endif
 
 	return 0;
 failed:

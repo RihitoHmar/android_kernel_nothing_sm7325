@@ -51,6 +51,45 @@ int sendnlmsg(char *msg)
 	return ret;
 }
 
+/*
+ * Send one event byte followed by optional payload to userspace.
+ * Layout: [0] = event, [1..] = data (max MAX_MSGSIZE - 1 bytes).
+ */
+int sendnlmsg_data(u8 event, const void *data, size_t data_len)
+{
+	struct sk_buff *skb;
+	struct nlmsghdr *nlh;
+	u8 *payload;
+	int ret;
+
+	if (!nl_sk || pid <= 0)
+		return -ENODEV;
+	if (data_len > MAX_MSGSIZE - 1)
+		return -EMSGSIZE;
+
+	skb = alloc_skb(NLMSG_SPACE(MAX_MSGSIZE), GFP_ATOMIC);
+	if (!skb)
+		return -ENOMEM;
+
+	nlh = nlmsg_put(skb, 0, 0, 0, MAX_MSGSIZE, 0);
+	if (!nlh) {
+		kfree_skb(skb);
+		return -EMSGSIZE;
+	}
+
+	NETLINK_CB(skb).portid = 0;
+	NETLINK_CB(skb).dst_group = 0;
+
+	payload = NLMSG_DATA(nlh);
+	memset(payload, 0, MAX_MSGSIZE);
+	payload[0] = event;
+	if (data && data_len)
+		memcpy(payload + 1, data, data_len);
+
+	ret = netlink_unicast(nl_sk, skb, pid, MSG_DONTWAIT);
+	return ret > 0 ? 0 : ret;
+}
+
 static void nl_data_ready(struct sk_buff *__skb)
 {
 	struct sk_buff *skb;

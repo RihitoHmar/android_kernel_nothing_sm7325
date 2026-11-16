@@ -23,6 +23,7 @@
 #include "sde_dbg.h"
 #include "sde_dsc_helper.h"
 #include "sde_vdc_helper.h"
+#include <linux/soc/qcom/nt_display_notifier.h>
 
 #define NT37705_PANEL_NAME "nt37705 amoled fhd+ 120hz cmd mode dsi visionox panel"
 

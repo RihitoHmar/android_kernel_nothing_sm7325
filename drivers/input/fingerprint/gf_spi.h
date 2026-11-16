@@ -8,6 +8,8 @@
 
 #include <linux/types.h>
 #include <linux/notifier.h>
+#include <linux/soc/qcom/nt_display_notifier.h>
+#include <linux/soc/qcom/touchpanel_event_notify.h>
 /**********************************************************/
 enum FP_MODE{
 	GF_IMAGE_MODE = 0,
@@ -109,6 +111,11 @@ struct gf_ioc_chip_info {
 #define GF_NET_EVENT_IRQ 1
 #define GF_NET_EVENT_FB_BLACK 2
 #define GF_NET_EVENT_FB_UNBLACK 3
+/* Values match the Nothing Phone (3) driver */
+#define GF_NET_EVENT_FINGER_DOWN 7
+#define GF_NET_EVENT_FINGER_UP 8
+#define GF_NET_EVENT_UI_READY 9
+#define GF_NET_EVENT_UI_DISAPPEAR 10
 #define NETLINK_TEST 25
 
 struct gf_dev {
@@ -134,7 +141,9 @@ struct gf_dev {
 #ifdef GF_FASYNC
 	struct fasync_struct *async;
 #endif
-	struct notifier_block notifier;
+	void *panel_cookie;
+	struct notifier_block tp_notifier;
+	struct notifier_block display_notifier;
 	char device_available;
 	char fb_black;
 
@@ -152,6 +161,7 @@ int gf_hw_reset(struct gf_dev *gf_dev, unsigned int delay_ms);
 int gf_irq_num(struct gf_dev *gf_dev);
 
 int sendnlmsg(char *msg);
+int sendnlmsg_data(u8 event, const void *data, size_t data_len);
 int netlink_init(void);
 void netlink_exit(void);
 #endif /*__GF_SPI_H*/

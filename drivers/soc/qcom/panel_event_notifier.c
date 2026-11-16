@@ -127,11 +127,11 @@ void panel_event_notification_trigger(enum panel_event_notifier_tag tag,
 		 struct panel_event_notification *notification)
 {
 	struct panel_event_notifier_entry *entry;
-	panel_event_notifier_handler handler = NULL;
+	panel_event_notifier_handler handler;
 	void *pvt_data;
 	int i;
 
-	if (!panel_event_notifier_tag_valid(tag)) {
+	if (!notification || !panel_event_notifier_tag_valid(tag)) {
 		pr_err("Invalid panel notifier tag\n");
 		return;
 	}
@@ -139,16 +139,14 @@ void panel_event_notification_trigger(enum panel_event_notifier_tag tag,
 	for (i = 0; i < PANEL_EVENT_NOTIFIER_CLIENT_MAX; i++) {
 		mutex_lock(&panel_event_notifier_entries_lock);
 		entry = &panel_event_notifier_entries[i];
-		if (notification->panel != entry->panel) {
-			pr_debug("invalid panel found notification_panel:0x%x entry_panel:0x%x\n",
-					notification->panel, entry->panel);
+		if (!entry->handler || notification->panel != entry->panel) {
 			mutex_unlock(&panel_event_notifier_entries_lock);
 			continue;
 		}
 
 		/* skip client entries not subscribed to tag */
 		if (entry->tag != tag) {
-			pr_err("tag mismatch entry->tag:%d tag:%d\n", entry->tag, tag);
+			pr_debug("tag mismatch entry->tag:%d tag:%d\n", entry->tag, tag);
 			mutex_unlock(&panel_event_notifier_entries_lock);
 			continue;
 		}
@@ -160,8 +158,7 @@ void panel_event_notification_trigger(enum panel_event_notifier_tag tag,
 		pr_debug("triggering notification for tag:%d, type:%d\n",
 				tag, notification->notif_type);
 
-		if (handler)
-			handler(tag, notification, pvt_data);
+		handler(tag, notification, pvt_data);
 
 	}
 }

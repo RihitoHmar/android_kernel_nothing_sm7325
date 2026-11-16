@@ -310,7 +310,7 @@ static inline int cpuidle_register_governor(struct cpuidle_governor *gov)
 #ifdef CONFIG_ARM_QCOM_LPM_CPUIDLE
 extern bool lpm_sleep_disabled(void);
 #else
-static bool lpm_sleep_disabled(void)
+static inline bool lpm_sleep_disabled(void)
 {
 	return false;
 }

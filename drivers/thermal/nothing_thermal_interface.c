@@ -17,9 +17,10 @@
 #include <linux/string.h>
 #include <linux/suspend.h>
 #include <linux/thermal.h>
-#if IS_ENABLED(CONFIG_DRM_PANEL)
+#if IS_ENABLED(CONFIG_DRM_PANEL) && IS_ENABLED(CONFIG_QCOM_PANEL_EVENT_NOTIFIER)
 #define NOTHING_THERMAL_PANEL_NOTIFIER
 #include <drm/drm_panel.h>
+#include <linux/soc/qcom/panel_event_notifier.h>
 #include <linux/workqueue.h>
 #endif
 
@@ -35,7 +36,7 @@
 #define PANEL_REG_RETRY_MS	1000
 #define PANEL_REG_MAX_TRIES	60
 
-static struct drm_panel *active_panel;
+static void *panel_cookie;
 static bool panel_notifier_registered;
 static int panel_reg_tries;
 static struct delayed_work panel_reg_work;
@@ -599,30 +600,22 @@ static void nothing_destroy_thermal_message_node(void)
 }
 
 #ifdef NOTHING_THERMAL_PANEL_NOTIFIER
-static int nothing_thermal_panel_event(struct notifier_block *nb,
-		unsigned long event, void *data)
+static void nothing_thermal_panel_event(enum panel_event_notifier_tag tag,
+		struct panel_event_notification *notif, void *pvt_data)
 {
-	struct drm_panel_notifier *evdata = data;
-	int *blank;
+	if (!notif || notif->notif_data.early_trigger)
+		return;
 
-	/* Only the post-commit event: screen_state follows the real panel state */
-	if (event != DRM_PANEL_EVENT_BLANK)
-		return NOTIFY_DONE;
-
-	if (!evdata || !evdata->data)
-		return NOTIFY_DONE;
-
-	blank = evdata->data;
-	switch (*blank) {
-	case DRM_PANEL_BLANK_UNBLANK:
+	switch (notif->notif_type) {
+	case DRM_PANEL_EVENT_UNBLANK:
 		screen_state = 1;
 		break;
-	case DRM_PANEL_BLANK_POWERDOWN:
-	case DRM_PANEL_BLANK_LP:
+	case DRM_PANEL_EVENT_BLANK:
+	case DRM_PANEL_EVENT_BLANK_LP:
 		screen_state = 0;
 		break;
 	default:
-		return NOTIFY_DONE;
+		return;
 	}
 
 	if (screen_last_status != screen_state) {
@@ -630,13 +623,7 @@ static int nothing_thermal_panel_event(struct notifier_block *nb,
 			sysfs_notify(&nothing_thermal_dev.dev->kobj, NULL, "screen_state");
 		screen_last_status = screen_state;
 	}
-
-	return NOTIFY_OK;
 }
-
-static struct notifier_block nothing_thermal_drm_nb = {
-	.notifier_call = nothing_thermal_panel_event,
-};
 
 /*
  * Find the panel from our own DT node (qcom,display-panels) and subscribe to
@@ -648,7 +635,8 @@ static void nothing_thermal_panel_reg_work(struct work_struct *work)
 {
 	struct device_node *np, *pnode;
 	struct drm_panel *panel = ERR_PTR(-ENODEV);
-	int i, count, rc;
+	void *cookie;
+	int i, count;
 
 	if (panel_notifier_registered)
 		return;
@@ -689,14 +677,16 @@ static void nothing_thermal_panel_reg_work(struct work_struct *work)
 		return;
 	}
 
-	rc = drm_panel_notifier_register(panel, &nothing_thermal_drm_nb);
-	if (rc) {
-		pr_err("%s: Failed to register DRM panel notifier, rc=%d\n",
-		       __func__, rc);
+	cookie = panel_event_notifier_register(PANEL_EVENT_NOTIFICATION_PRIMARY,
+			PANEL_EVENT_NOTIFIER_CLIENT_THERMAL, panel,
+			nothing_thermal_panel_event, NULL);
+	if (IS_ERR(cookie)) {
+		pr_err("%s: Failed to register panel event notifier, rc=%ld\n",
+		       __func__, PTR_ERR(cookie));
 		return;
 	}
 
-	active_panel = panel;
+	panel_cookie = cookie;
 	panel_notifier_registered = true;
 	pr_info("%s: Registered DRM panel notifier\n", __func__);
 }
@@ -785,7 +775,8 @@ static void __exit nothing_thermal_interface_exit(void)
 #ifdef NOTHING_THERMAL_PANEL_NOTIFIER
 	cancel_delayed_work_sync(&panel_reg_work);
 	if (panel_notifier_registered) {
-		drm_panel_notifier_unregister(active_panel, &nothing_thermal_drm_nb);
+		panel_event_notifier_unregister(panel_cookie);
+		panel_cookie = NULL;
 		panel_notifier_registered = false;
 	}
 #endif

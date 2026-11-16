@@ -451,6 +451,7 @@ config SPRD_THERMAL
 config NOTHING_THERMAL_INTERFACE
 	tristate "Nothing thermal control interface"
 	depends on THERMAL && QGKI && NOTHING
+	depends on QCOM_PANEL_EVENT_NOTIFIER || !QCOM_PANEL_EVENT_NOTIFIER
 	help
 	  Support for Nothing thermal control interface.
 

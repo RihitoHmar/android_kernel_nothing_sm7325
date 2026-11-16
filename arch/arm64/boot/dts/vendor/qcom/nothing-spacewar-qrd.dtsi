@@ -36,13 +36,12 @@
 				       &dsi_r66451_amoled_144hz_video_cphy
 				       &dsi_nt37705_visionox_amoled_120hz_cmd>;
 	};
-};
 
-/* read by lpm-levels.c to find the panel for deep-idle gating */
-&{/soc/qcom,lpm-levels} {
-	qcom,display-panels = <&dsi_rm692e5_visionox_amoled_120hz_cmd
-			       &dsi_r66451_amoled_144hz_video_cphy
-			       &dsi_nt37705_visionox_amoled_120hz_cmd>;
+	qcom,lpm-levels {
+		qcom,display-panels = <&dsi_rm692e5_visionox_amoled_120hz_cmd
+				       &dsi_r66451_amoled_144hz_video_cphy
+				       &dsi_nt37705_visionox_amoled_120hz_cmd>;
+	};
 };
 
 &removed_mem {

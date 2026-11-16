@@ -42,6 +42,7 @@
 #include <linux/cpufreq.h>
 #include <linux/pm_wakeup.h>
 #include <drm/drm_panel.h>
+#include <linux/soc/qcom/panel_event_notifier.h>
 #include "gf_spi.h"
 
 #if defined(USE_SPI_BUS)
@@ -537,6 +538,9 @@ static long gf_compat_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 #endif /*CONFIG_COMPAT*/
 
 
+static void goodix_panel_event_handler(enum panel_event_notifier_tag tag,
+		struct panel_event_notification *notif, void *pvt_data);
+
 static int gf_open(struct inode *inode, struct file *filp)
 {
 	struct gf_dev *gf_dev = &gf;
@@ -563,10 +567,20 @@ static int gf_open(struct inode *inode, struct file *filp)
 				status = check_drm_dt(gf_dev);
 				if(status)
 					pr_err("goodix fp parse drm-panel fail\n");
-				if(gf_dev->active_panel){
-					status = drm_panel_notifier_register(gf_dev->active_panel, &gf_dev->notifier);
-					if(status)
-						pr_err("goodix fp drm_panel_notifier_register fail: %d\n",status);
+				/* Register once; it stays until gf_remove() */
+				if (gf_dev->active_panel && !gf_dev->panel_cookie) {
+					void *cookie;
+
+					cookie = panel_event_notifier_register(
+						PANEL_EVENT_NOTIFICATION_PRIMARY,
+						PANEL_EVENT_NOTIFIER_CLIENT_FINGERPRINT,
+						gf_dev->active_panel,
+						goodix_panel_event_handler, gf_dev);
+					if (IS_ERR(cookie))
+						pr_err("goodix fp panel_event_notifier_register fail: %ld\n",
+						       PTR_ERR(cookie));
+					else
+						gf_dev->panel_cookie = cookie;
 				}
 				status = gf_parse_dts(gf_dev);
 				if (status)
@@ -643,57 +657,104 @@ static const struct file_operations gf_fops = {
 #endif
 };
 
-static int goodix_fb_state_chg_callback(struct notifier_block *nb,
-		unsigned long val, void *data)
+static void goodix_panel_event_handler(enum panel_event_notifier_tag tag,
+		struct panel_event_notification *notif, void *pvt_data)
 {
-	struct gf_dev *gf_dev;
-	struct drm_panel_notifier *evdata = data;
-	unsigned int blank;
+	struct gf_dev *gf_dev = pvt_data;
 	char msg = 0;
 
-	if (val != DRM_PANEL_EARLY_EVENT_BLANK)
-		return 0;
-	pr_info("[info] %s go to the goodix_fb_state_chg_callback value = %d\n",
-			__func__, (int)val);
-	gf_dev = container_of(nb, struct gf_dev, notifier);
-	if (evdata && evdata->data && val == DRM_PANEL_EARLY_EVENT_BLANK && gf_dev) {
-		blank = *(int *)(evdata->data);
-		switch (blank) {
-		case DRM_PANEL_BLANK_POWERDOWN:
-			if (gf_dev->device_available == 1) {
-				gf_dev->fb_black = 1;
+	if (!notif || !gf_dev)
+		return;
+
+	/* Same as the old DRM_PANEL_EARLY_EVENT_BLANK: pre-commit only */
+	if (!notif->notif_data.early_trigger)
+		return;
+
+	pr_info("[info] %s panel event type = %d\n", __func__,
+			(int)notif->notif_type);
+
+	switch (notif->notif_type) {
+	case DRM_PANEL_EVENT_BLANK:
+		if (gf_dev->device_available == 1) {
+			gf_dev->fb_black = 1;
 #if defined(GF_NETLINK_ENABLE)
-				msg = GF_NET_EVENT_FB_BLACK;
-				sendnlmsg(&msg);
+			msg = GF_NET_EVENT_FB_BLACK;
+			sendnlmsg(&msg);
 #elif defined(GF_FASYNC)
-				if (gf_dev->async)
-					kill_fasync(&gf_dev->async, SIGIO, POLL_IN);
+			if (gf_dev->async)
+				kill_fasync(&gf_dev->async, SIGIO, POLL_IN);
 #endif
-			}
-			break;
-		case DRM_PANEL_BLANK_UNBLANK:
-			if (gf_dev->device_available == 1) {
-				gf_dev->fb_black = 0;
-#if defined(GF_NETLINK_ENABLE)
-				msg = GF_NET_EVENT_FB_UNBLACK;
-				sendnlmsg(&msg);
-#elif defined(GF_FASYNC)
-				if (gf_dev->async)
-					kill_fasync(&gf_dev->async, SIGIO, POLL_IN);
-#endif
-			}
-			break;
-		default:
-			pr_info("%s defalut\n", __func__);
-			break;
 		}
+		break;
+	case DRM_PANEL_EVENT_UNBLANK:
+		if (gf_dev->device_available == 1) {
+			gf_dev->fb_black = 0;
+#if defined(GF_NETLINK_ENABLE)
+			msg = GF_NET_EVENT_FB_UNBLACK;
+			sendnlmsg(&msg);
+#elif defined(GF_FASYNC)
+			if (gf_dev->async)
+				kill_fasync(&gf_dev->async, SIGIO, POLL_IN);
+#endif
+		}
+		break;
+	default:
+		pr_debug("%s ignored panel event %d\n", __func__,
+				(int)notif->notif_type);
+		break;
 	}
+}
+
+static int goodix_tp_notifier_call(struct notifier_block *nb,
+		unsigned long event, void *data)
+{
+	struct gf_dev *gf_dev = container_of(nb, struct gf_dev, tp_notifier);
+	struct touchpanel_coordinate *coord = data;
+	u8 msg;
+
+	if (!coord || gf_dev->device_available != 1)
+		return NOTIFY_DONE;
+
+	switch (event) {
+	case TOUCHPANEL_EVENT_NOTIFIER_EVENT_FINGER_DOWN:
+		msg = GF_NET_EVENT_FINGER_DOWN;
+		break;
+	case TOUCHPANEL_EVENT_NOTIFIER_EVENT_FINGER_UP:
+		msg = GF_NET_EVENT_FINGER_UP;
+		break;
+	default:
+		return NOTIFY_DONE;
+	}
+
+	pr_debug("touch event %d x=%d y=%d\n", msg, coord->x, coord->y);
+#if defined(GF_NETLINK_ENABLE)
+	sendnlmsg_data(msg, coord, sizeof(*coord));
+#endif
 	return NOTIFY_OK;
 }
 
-static struct notifier_block goodix_noti_block = {
-	.notifier_call = goodix_fb_state_chg_callback,
-};
+static int goodix_display_notifier_call(struct notifier_block *nb,
+		unsigned long event, void *data)
+{
+	struct gf_dev *gf_dev = container_of(nb, struct gf_dev, display_notifier);
+	struct fp_notify_event *fp_event = data;
+	u8 msg;
+
+	if (event != FP_NOTIFIER_EVENT_UI || !fp_event ||
+			gf_dev->device_available != 1)
+		return NOTIFY_DONE;
+
+	if (fp_event->hbm_status == 1 && fp_event->ui_status == 1)
+		msg = GF_NET_EVENT_UI_READY;
+	else
+		msg = GF_NET_EVENT_UI_DISAPPEAR;
+
+	pr_debug("ui event %d hbm=%d\n", msg, fp_event->hbm_status);
+#if defined(GF_NETLINK_ENABLE)
+	sendnlmsg_data(msg, fp_event, sizeof(*fp_event));
+#endif
+	return NOTIFY_OK;
+}
 
 static struct class *gf_class;
 #if defined(USE_SPI_BUS)
@@ -720,6 +781,7 @@ static int gf_probe(struct platform_device *pdev)
 	gf_dev->pwr_gpio = -EINVAL;
 	gf_dev->device_available = 0;
 	gf_dev->fb_black = 0;
+	gf_dev->panel_cookie = NULL;
 
 	/* If we can allocate a minor number, hook up this device.
 	 * Reusing minors is fine so long as udev or mdev is working.
@@ -777,10 +839,16 @@ static int gf_probe(struct platform_device *pdev)
 	spi_clock_set(gf_dev, 1000000);
 #endif
 
-	gf_dev->notifier = goodix_noti_block;
-	/*fb_register_client(&gf_dev->notifier);*/
-
 	fp_ws = wakeup_source_register(&gf_dev->spi->dev,"fp_ws");
+
+	/* Optional events: a failure here must not fail the probe */
+	gf_dev->tp_notifier.notifier_call = goodix_tp_notifier_call;
+	if (touchpanel_event_register_client(&gf_dev->tp_notifier))
+		pr_err("failed to register touchpanel notifier\n");
+
+	gf_dev->display_notifier.notifier_call = goodix_display_notifier_call;
+	if (nt_display_event_register_notifier(&gf_dev->display_notifier))
+		pr_err("failed to register display notifier\n");
 
 	pr_info("version V%d.%d.%02d\n", VER_MAJOR, VER_MINOR, PATCH_LEVEL);
 
@@ -818,8 +886,13 @@ static int gf_remove(struct platform_device *pdev)
 {
 	struct gf_dev *gf_dev = &gf;
 
+	touchpanel_event_unregister_client(&gf_dev->tp_notifier);
+	nt_display_event_unregister_notifier(&gf_dev->display_notifier);
 	wakeup_source_unregister(fp_ws);
-	fb_unregister_client(&gf_dev->notifier);
+	if (gf_dev->panel_cookie) {
+		panel_event_notifier_unregister(gf_dev->panel_cookie);
+		gf_dev->panel_cookie = NULL;
+	}
 	if (gf_dev->input)
 		input_unregister_device(gf_dev->input);
 	input_free_device(gf_dev->input);
