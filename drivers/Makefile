@@ -193,3 +193,4 @@ obj-y				+= nothing_thermal/
 obj-y				+= nothing_performance/
 obj-y				+= oem-bootinfo/
 obj-y				+= kjson/
+obj-$(CONFIG_FGETPRIORITY) += fgetpriority/

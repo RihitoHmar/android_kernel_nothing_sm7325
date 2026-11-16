@@ -240,4 +240,6 @@ source "drivers/oem-bootinfo/Kconfig"
 
 source "drivers/kjson/Kconfig"
 
+source "drivers/fgetpriority/Kconfig"
+
 endmenu
