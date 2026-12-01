@@ -5,3 +5,4 @@ obj-$(CONFIG_OEM_HWINFO) += hwinfo.o
 obj-$(CONFIG_OEM_CABLE) += cable_state.o
 obj-$(CONFIG_OEM_ERRCODE) += errcode.o
 
+obj-y += nt_error_report.o

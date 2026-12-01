@@ -40,6 +40,7 @@
 #if defined(CONFIG_DRM)
 #include <drm/drm_panel.h>
 #include <linux/soc/qcom/panel_event_notifier.h>
+#include <linux/soc/qcom/touchpanel_event_notify.h>
 #endif
 #include "focaltech_core.h"
 
@@ -434,6 +435,13 @@ void fts_release_all_finger(void)
     input_sync(ts_data->pen_dev);
 #endif
 
+    if (ts_data->touch_points) {
+        struct touchpanel_coordinate coordinate = { 0, 0 };
+
+        touchpanel_event_call_notifier(
+                TOUCHPANEL_EVENT_NOTIFIER_EVENT_FINGER_UP, &coordinate);
+    }
+
     ts_data->touch_points = 0;
     ts_data->key_state = 0;
     mutex_unlock(&ts_data->report_mutex);
@@ -479,6 +487,33 @@ static int fts_input_report_key(struct fts_ts_data *ts_data, struct ts_event *ke
         }
     }
     return -EINVAL;
+}
+
+static void fts_notify_fingerprint_touch(struct fts_ts_data *ts_data,
+        struct ts_event *events, int touch_down_point_cur)
+{
+    int i = 0;
+    bool down = false;
+    struct touchpanel_coordinate coordinate = { 0, 0 };
+
+    if (touch_down_point_cur && !ts_data->touch_points)
+        down = true;    /* first finger down */
+    else if (touch_down_point_cur || !ts_data->touch_points)
+        return;         /* no down/up transition */
+
+    /* entries past touch_event_num are stale, don't read them */
+    for (i = 0; i < ts_data->touch_event_num; i++) {
+        if (down ? EVENT_DOWN(events[i].flag) : EVENT_UP(events[i].flag)) {
+            coordinate.x = events[i].x;
+            coordinate.y = events[i].y;
+            break;
+        }
+    }
+
+    /* FINGER_UP is sent even without an UP event (coordinates 0,0) */
+    touchpanel_event_call_notifier(down ?
+            TOUCHPANEL_EVENT_NOTIFIER_EVENT_FINGER_DOWN :
+            TOUCHPANEL_EVENT_NOTIFIER_EVENT_FINGER_UP, &coordinate);
 }
 
 #if FTS_MT_PROTOCOL_B_EN
@@ -542,6 +577,8 @@ static int fts_input_report_b(struct fts_ts_data *ts_data, struct ts_event *even
         input_report_key(input_dev, BTN_TOUCH, 0);
     }
 
+    fts_notify_fingerprint_touch(ts_data, events, touch_down_point_cur);
+
     ts_data->touch_points = touch_down_point_cur;
     input_sync(input_dev);
     return 0;
@@ -588,6 +625,8 @@ static int fts_input_report_a(struct fts_ts_data *ts_data, struct ts_event *even
         input_report_key(input_dev, BTN_TOUCH, 0);
         input_mt_sync(input_dev);
     }
+
+    fts_notify_fingerprint_touch(ts_data, events, touch_down_point_num_cur);
 
     ts_data->touch_points = touch_down_point_num_cur;
     input_sync(input_dev);

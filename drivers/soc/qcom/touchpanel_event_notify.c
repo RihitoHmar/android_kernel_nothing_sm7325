@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 #include <linux/soc/qcom/touchpanel_event_notify.h>
 #include <linux/notifier.h>
 #include <linux/module.h>
@@ -35,5 +36,6 @@ int touchpanel_event_call_notifier(unsigned long val, void *data)
 }
 EXPORT_SYMBOL_GPL(touchpanel_event_call_notifier);
 
+MODULE_DESCRIPTION("Touchpanel (FOD) event notifier");
 MODULE_LICENSE("GPL");
 

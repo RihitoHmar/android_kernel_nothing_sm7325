@@ -10,6 +10,7 @@
 #include <linux/of_gpio.h>
 #include <linux/pwm.h>
 #include <video/mipi_display.h>
+#include <linux/soc/qcom/nt_display_notifier.h>
 
 #include "dsi_panel.h"
 
@@ -4874,7 +4875,10 @@ int dsi_panel_set_lp1(struct dsi_panel *panel)
 		       panel->name, rc);
 
 #ifdef CONFIG_NOTHING
-	finger_hbm_flag = 0;
+	if (finger_hbm_flag) {
+		finger_hbm_flag = 0;
+		nt_display_update_lcm_state_to_fingerprint(0);
+	}
 #endif
 
 	rc = dsi_panel_set_doze(panel, panel->bl_config.bl_level_nodim);
@@ -4911,7 +4915,10 @@ int dsi_panel_set_lp2(struct dsi_panel *panel)
 		       panel->name, rc);
 
 #ifdef CONFIG_NOTHING
-	finger_hbm_flag = 0;
+	if (finger_hbm_flag) {
+		finger_hbm_flag = 0;
+		nt_display_update_lcm_state_to_fingerprint(0);
+	}
 #endif
 
 	rc = dsi_panel_set_doze(panel, panel->bl_config.bl_level_nodim);
@@ -5423,7 +5430,10 @@ int dsi_panel_disable(struct dsi_panel *panel)
 #endif
 
 #ifdef CONFIG_NOTHING
-	finger_hbm_flag = 0;
+	if (finger_hbm_flag) {
+		finger_hbm_flag = 0;
+		nt_display_update_lcm_state_to_fingerprint(0);
+	}
 #endif
 
 	mutex_unlock(&panel->panel_lock);

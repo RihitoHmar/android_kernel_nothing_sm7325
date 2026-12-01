@@ -20,6 +20,7 @@
 #include "sde_crtc.h"
 #include "sde_rm.h"
 #include "sde_vm.h"
+#include <linux/soc/qcom/nt_display_notifier.h>
 #include <drm/drm_probe_helper.h>
 
 #include "sde_trace.h"
@@ -955,7 +956,10 @@ static int _sde_connector_update_finger_hbm_status(
 	lhbm = dsi_panel_has_lhbm(display->panel);
 
 	if (display->panel->power_mode == SDE_MODE_DPMS_OFF) {
-		finger_hbm_flag = 0;
+		if (finger_hbm_flag) {
+			finger_hbm_flag = 0;
+			nt_display_update_lcm_state_to_fingerprint(0);
+		}
 		return 0;
 	}
 
@@ -980,6 +984,8 @@ static int _sde_connector_update_finger_hbm_status(
 
 	/* don't enter FOD HBM if userspace brightness is already higher */
 	if (want && !lhbm && bl->real_bl_level >= bl->bl_hbm_level) {
+		if (c_conn->fingerlayer_dirty)
+			nt_display_update_lcm_state_to_fingerprint(1);
 		c_conn->fingerlayer_dirty = false;
 		return 0;
 	}
@@ -1022,6 +1028,8 @@ static int _sde_connector_update_finger_hbm_status(
 			c_conn->last_panel_power_mode = c_conn->lp_mode;
 		}
 	}
+
+	nt_display_update_lcm_state_to_fingerprint(finger_hbm_flag);
 
 	if (is_aosp)
 		dsi_panel_set_fod_ui(display->panel, finger_hbm_flag);
@@ -3354,6 +3362,8 @@ static ssize_t hbm_mode_store(struct device *device,
 
 	hbm_mode_flag = hbm_mode ? 1 : 0;
 
+	nt_display_update_lcm_state_to_fingerprint(hbm_mode_flag);
+
 	if (sde_conn->bl_device)
 		sde_backlight_device_update_status(sde_conn->bl_device);
 
@@ -3743,6 +3753,7 @@ static ssize_t kobj_hbm_mode_store(struct kobject *kobj,
 		return rc;
 
 	hbm_mode_flag = val ? 1 : 0;
+	nt_display_update_lcm_state_to_fingerprint(hbm_mode_flag);
 
 	if (panel_feature_sde_conn && panel_feature_sde_conn->bl_device)
 		sde_backlight_device_update_status(

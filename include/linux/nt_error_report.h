@@ -1,6 +1,8 @@
 #ifndef _NT_ERROR_REPORT_H
 #define _NT_ERROR_REPORT_H
 
+#include <linux/printk.h>
+
 #define NT_ER_INFO_PRINT(fmt, arg...) \
     pr_info("[nt_error_report] " fmt, ##arg)
 #define NT_ER_ERR_PRINT(fmt, arg...) \

@@ -33,16 +33,18 @@ int nt_display_event_call_notifier(unsigned long val, void *data)
 {
 	return blocking_notifier_call_chain(&nt_display_event_notifier_list, val, data);
 }
+EXPORT_SYMBOL(nt_display_event_call_notifier);
 /**
  *  nt_display_update_lcm_state_to_fingerprint - update ui&hbm status to fingerprint
  */
 void nt_display_update_lcm_state_to_fingerprint(int hbm_status)
 {
-	struct fp_notify_event event;
-	event.hbm_status = hbm_status;
-	event.ui_status = 1;
+	struct fp_notify_event event = {
+		.hbm_status = hbm_status,
+		.ui_status = 1,
+		.delay = 0,
+	};
 	nt_display_event_call_notifier(FP_NOTIFIER_EVENT_UI, &event);
 }
 EXPORT_SYMBOL(nt_display_update_lcm_state_to_fingerprint);
 MODULE_LICENSE("GPL v2");
-
