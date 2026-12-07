@@ -156,8 +156,8 @@ static long amrnb_in_ioctl(struct file *file,
 			sizeof(struct msm_audio_amrnb_enc_config_v2))) {
 			pr_err("%s: copy_to_user for AUDIO_GET_AMRNB_ENC_CONFIG_V2 failed\n",
 				__func__);
-			rc = -EFAULT;
 		}
+		rc = -EFAULT;
 		break;
 	}
 	case AUDIO_SET_AMRNB_ENC_CONFIG_V2: {
