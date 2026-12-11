@@ -239,8 +239,6 @@ void rcu_unexpedite_gp(void)
 }
 EXPORT_SYMBOL_GPL(rcu_unexpedite_gp);
 
-static bool rcu_boot_ended __read_mostly;
-
 /*
  * Minimum time in milliseconds from the start boot until RCU can consider
  * in-kernel boot as completed.  This can also be tuned at runtime to end the
@@ -695,10 +693,6 @@ static void test_callback(struct rcu_head *r)
 
 DEFINE_STATIC_SRCU(early_srcu);
 static unsigned long early_srcu_cookie;
-
-struct early_boot_kfree_rcu {
-	struct rcu_head rh;
-};
 
 struct early_boot_kfree_rcu {
 	struct rcu_head rh;
