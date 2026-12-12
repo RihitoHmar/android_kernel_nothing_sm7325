@@ -23,7 +23,7 @@
 	};
 
 	nothing_touch {
-		compatible = "nothing-touch";
+		compatible = "nothing-touch, goodix,brl-d";
 		status = "okay";
 
 	};
