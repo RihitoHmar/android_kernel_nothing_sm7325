@@ -35,6 +35,12 @@ extern struct device *global_spi_parent_device;
 
 static int goodix_send_ic_config(struct goodix_ts_core *cd, int type);
 
+#ifdef GOODIX_NOTHING_TOUCHFEATURE
+static void goodix_touchfeature_restore(struct goodix_ts_core *cd);
+#else
+static inline void goodix_touchfeature_restore(struct goodix_ts_core *cd) { }
+#endif
+
 /* show driver infomation */
 static ssize_t driver_info_show(struct device *dev,
 				struct device_attribute *attr, char *buf)
@@ -1855,12 +1861,14 @@ static int goodix_ts_resume(struct goodix_ts_core *core_data)
 	}
 
 	/* enable charger mode */
-	if (core_data->charger_status)
+	if (core_data->charger_status > 0)
 		hw_ops->charger_on(core_data, true);
 
 	/* enable palm sensor */
 	if (core_data->palm_status)
 		hw_ops->palm_on(core_data, core_data->palm_status);
+
+	goodix_touchfeature_restore(core_data);
 
 	/* enable irq */
 	if (!core_data->gesture_type)
@@ -2073,6 +2081,271 @@ static int goodix_ts_get_lockdown_info(struct goodix_ts_core *cd)
 	return 0;
 }
 
+#ifdef GOODIX_NOTHING_TOUCHFEATURE
+static struct nothing_touch_interface nt_intf;
+
+static void goodix_set_game_work(struct work_struct *work)
+{
+	struct goodix_ts_hw_ops *hw_ops = goodix_core_data->hw_ops;
+	u8 data0 = 0, data1 = 0;
+	u8 temp_value = 0;
+	bool on = false;
+	int ret = 0, i = 0;
+
+	if (goodix_core_data->work_status == TP_SLEEP) {
+		ts_info(NULL, "suspended, skip");
+		return;
+	}
+
+	for (i = 0; i <= Touch_Panel_Orientation; i++) {
+		switch (i) {
+		case Touch_Game_Mode:
+			temp_value = nt_intf.touch_mode[Touch_Game_Mode][SET_CUR_VALUE];
+			on = !!temp_value;
+			break;
+		case Touch_UP_THRESHOLD:
+			temp_value = nt_intf.touch_mode[Touch_UP_THRESHOLD][SET_CUR_VALUE];
+			data0 &= 0xF8;
+			data0 |= temp_value;
+			break;
+		case Touch_Tolerance:
+			temp_value = nt_intf.touch_mode[Touch_Tolerance][SET_CUR_VALUE];
+			data0 &= 0xC7;
+			data0 |= (temp_value << 3);
+			break;
+		case Touch_Panel_Orientation:
+			temp_value = nt_intf.touch_mode[Touch_Panel_Orientation][SET_CUR_VALUE];
+			switch (temp_value) {
+			case PANEL_ORIENTATION_DEGREE_90:
+				temp_value = 1;
+				break;
+			case PANEL_ORIENTATION_DEGREE_270:
+				temp_value = 2;
+				break;
+			default:
+				temp_value = 0;
+				break;
+			}
+
+			data0 &= 0x3F;
+			data0 |= (temp_value << 6);
+			break;
+		case Touch_Aim_Sensitivity:
+			temp_value = nt_intf.touch_mode[Touch_Aim_Sensitivity][SET_CUR_VALUE];
+			data1 &= 0xC7;
+			data1 |= (temp_value << 3);
+			break;
+		case Touch_Tap_Stability:
+			temp_value = nt_intf.touch_mode[Touch_Tap_Stability][SET_CUR_VALUE];
+			data1 &= 0xF8;
+			data1 |= temp_value;
+			break;
+		case Touch_Edge_Filter:
+			temp_value = nt_intf.touch_mode[Touch_Edge_Filter][SET_CUR_VALUE];
+			data1 &= 0x3F;
+			data1 |= (temp_value << 6);
+			break;
+		default:
+			break;
+		}
+	}
+
+	ret = hw_ops->game(goodix_core_data, data0, data1, on);
+	if (ret < 0)
+		ts_err(NULL, "send game mode fail");
+}
+
+static void goodix_touchfeature_restore(struct goodix_ts_core *cd)
+{
+	if (!cd->game_wq)
+		return;
+
+	if (nt_intf.touch_mode[Touch_Game_Mode][SET_CUR_VALUE])
+		queue_work(cd->game_wq, &cd->game_work);
+
+	if (nt_intf.touch_mode[Touch_Report_Rate][SET_CUR_VALUE])
+		cd->hw_ops->switch_report_rate(cd, true);
+}
+
+static int goodix_set_cur_value(int gtp_mode, int gtp_value)
+{
+	struct goodix_ts_core *cd = goodix_core_data;
+
+	ts_info(NULL, "mode:%d, value:%d", gtp_mode, gtp_value);
+	if (!cd || cd->init_stage != CORE_INIT_STAGE2 || !cd->game_wq) {
+		ts_err(NULL, "initialization not completed!");
+		return 0;
+	}
+
+	if (gtp_mode < 0 || gtp_mode >= Touch_Mode_NUM) {
+		ts_err(NULL, "gtp mode is error:%d", gtp_mode);
+		return -EINVAL;
+	}
+
+	nt_intf.touch_mode[gtp_mode][SET_CUR_VALUE] = gtp_value;
+
+	if (nt_intf.touch_mode[gtp_mode][SET_CUR_VALUE] >
+			nt_intf.touch_mode[gtp_mode][GET_MAX_VALUE]) {
+		nt_intf.touch_mode[gtp_mode][SET_CUR_VALUE] =
+			nt_intf.touch_mode[gtp_mode][GET_MAX_VALUE];
+	} else if (nt_intf.touch_mode[gtp_mode][SET_CUR_VALUE] <
+			nt_intf.touch_mode[gtp_mode][GET_MIN_VALUE]) {
+		nt_intf.touch_mode[gtp_mode][SET_CUR_VALUE] =
+			nt_intf.touch_mode[gtp_mode][GET_MIN_VALUE];
+	}
+
+	nt_intf.touch_mode[gtp_mode][GET_CUR_VALUE] =
+		nt_intf.touch_mode[gtp_mode][SET_CUR_VALUE];
+	gtp_value = nt_intf.touch_mode[gtp_mode][SET_CUR_VALUE];
+
+	switch (gtp_mode) {
+	case Touch_Doubletap_Mode:
+		if (gtp_value)
+			cd->gesture_type |= GESTURE_DOUBLE_TAP;
+		else
+			cd->gesture_type &= ~GESTURE_DOUBLE_TAP;
+		break;
+	case Touch_Aod_Enable:
+		if (gtp_value)
+			cd->gesture_type |= GESTURE_SINGLE_TAP;
+		else
+			cd->gesture_type &= ~GESTURE_SINGLE_TAP;
+		break;
+	case Touch_Report_Rate:
+		cd->report_rate = gtp_value ? 480 : 240;
+		if (cd->work_status != TP_SLEEP)
+			cd->hw_ops->switch_report_rate(cd, !!gtp_value);
+		break;
+	default:
+		if (gtp_mode <= Touch_Panel_Orientation)
+			queue_work(cd->game_wq, &cd->game_work);
+		break;
+	}
+
+	return 0;
+}
+
+static int goodix_get_mode_value(int mode, int value_type)
+{
+	int value = -1;
+
+	if (mode < Touch_Mode_NUM && mode >= 0)
+		value = nt_intf.touch_mode[mode][value_type];
+	else
+		ts_err(NULL, "don't support");
+
+	return value;
+}
+
+static int goodix_get_mode_all(int mode, int *value)
+{
+	if (mode < Touch_Mode_NUM && mode >= 0) {
+		value[0] = nt_intf.touch_mode[mode][GET_CUR_VALUE];
+		value[1] = nt_intf.touch_mode[mode][GET_DEF_VALUE];
+		value[2] = nt_intf.touch_mode[mode][GET_MIN_VALUE];
+		value[3] = nt_intf.touch_mode[mode][GET_MAX_VALUE];
+		ts_info(NULL, "mode: %d, value: %d: %d: %d: %d", mode,
+			value[0], value[1], value[2], value[3]);
+	}
+
+	return 0;
+}
+
+static int goodix_reset_mode(int mode)
+{
+	int i = 0;
+
+	ts_info(NULL, "mode:%d", mode);
+
+	if (mode < 0 || mode >= Touch_Mode_NUM)
+		return -EINVAL;
+
+	if (mode > 0) {
+		nt_intf.touch_mode[mode][SET_CUR_VALUE] =
+			nt_intf.touch_mode[mode][GET_DEF_VALUE];
+		nt_intf.touch_mode[mode][GET_CUR_VALUE] =
+			nt_intf.touch_mode[mode][SET_CUR_VALUE];
+		goodix_set_cur_value(mode, nt_intf.touch_mode[mode][SET_CUR_VALUE]);
+	} else {
+		for (i = 0; i <= Touch_Panel_Orientation; i++) {
+			if (i == Touch_Panel_Orientation)
+				continue;
+			nt_intf.touch_mode[i][SET_CUR_VALUE] =
+				nt_intf.touch_mode[i][GET_DEF_VALUE];
+			nt_intf.touch_mode[i][GET_CUR_VALUE] =
+				nt_intf.touch_mode[i][SET_CUR_VALUE];
+		}
+		if (goodix_core_data && goodix_core_data->game_wq)
+			queue_work(goodix_core_data->game_wq,
+				   &goodix_core_data->game_work);
+	}
+
+	return 0;
+}
+
+static void goodix_nt_set_range(int mode, int def, int min, int max)
+{
+	nt_intf.touch_mode[mode][GET_MAX_VALUE] = max;
+	nt_intf.touch_mode[mode][GET_MIN_VALUE] = min;
+	nt_intf.touch_mode[mode][GET_DEF_VALUE] = def;
+	nt_intf.touch_mode[mode][SET_CUR_VALUE] = def;
+	nt_intf.touch_mode[mode][GET_CUR_VALUE] = def;
+}
+
+static void goodix_init_touchmode_data(void)
+{
+	goodix_nt_set_range(Touch_Game_Mode, 0, 0, 1);
+	goodix_nt_set_range(Touch_Active_MODE, 0, 0, 1);
+	goodix_nt_set_range(Touch_UP_THRESHOLD, 2, 0, 4);
+	goodix_nt_set_range(Touch_Tolerance, 2, 0, 4);
+	goodix_nt_set_range(Touch_Aim_Sensitivity, 0, 0, 4);
+	goodix_nt_set_range(Touch_Tap_Stability, 0, 0, 4);
+	goodix_nt_set_range(Touch_Edge_Filter, 2, 0, 3);
+	goodix_nt_set_range(Touch_Panel_Orientation, 0, 0, 3);
+	goodix_nt_set_range(Touch_Report_Rate, 0, 0, 1);
+	goodix_nt_set_range(Touch_Aod_Enable, 1, 0, 1);
+	goodix_nt_set_range(Touch_Doubletap_Mode, 1, 0, 1);
+}
+
+static u8 goodix_panel_vendor_read(void)
+{
+	return goodix_core_data->lockdown_info[0];
+}
+
+static u8 goodix_panel_display_read(void)
+{
+	return goodix_core_data->lockdown_info[1];
+}
+
+static u8 goodix_panel_color_read(void)
+{
+	return goodix_core_data->lockdown_info[2];
+}
+
+static char goodix_touch_vendor_read(void)
+{
+	return '2';
+}
+
+static int goodix_palm_sensor_write(int value)
+{
+	struct goodix_ts_core *cd = goodix_core_data;
+	int ret = 0;
+
+	if (!cd) {
+		ts_err(NULL, "goodix core data is NULL");
+		return -EINVAL;
+	}
+
+	ts_info(NULL, "palm sensor value : %d", value);
+	cd->palm_status = value;
+	if (cd->work_status == TP_NORMAL)
+		ret = cd->hw_ops->palm_on(cd, !!value);
+
+	return ret;
+}
+#endif
+
 int goodix_ts_stage2_init(struct goodix_ts_core *cd)
 {
 	struct device *dev = cd->bus->dev;
@@ -2268,291 +2541,6 @@ static int goodix_start_later_init(struct goodix_ts_core *cd)
 	return 0;
 }
 
-#ifdef GOODIX_NOTHING_TOUCHFEATURE
-static struct nothing_touch_interface xm_intf;
-
-static void goodix_set_game_work(struct work_struct *work)
-{
-	struct goodix_ts_hw_ops *hw_ops = goodix_core_data->hw_ops;
-	u8 data0 = 0, data1 = 0;
-	u8 temp_value = 0;
-	bool on = false;
-	int ret = 0, i = 0;
-
-	if (goodix_core_data->work_status == TP_SLEEP) {
-		ts_info(NULL, "suspended, skip");
-		return;
-	}
-
-	for (i = 0; i <= Touch_Panel_Orientation; i++) {
-		switch (i) {
-		case Touch_Game_Mode:
-			temp_value = xm_intf.touch_mode[Touch_Game_Mode][SET_CUR_VALUE];
-			on = !!temp_value;
-			break;
-		case Touch_UP_THRESHOLD:
-			temp_value = xm_intf.touch_mode[Touch_UP_THRESHOLD][SET_CUR_VALUE];
-			data0 &= 0xF8;
-			data0 |= temp_value;
-			break;
-		case Touch_Tolerance:
-			temp_value = xm_intf.touch_mode[Touch_Tolerance][SET_CUR_VALUE];
-			data0 &= 0xC7;
-			data0 |= (temp_value << 3);
-			break;
-		case Touch_Panel_Orientation:
-			temp_value = xm_intf.touch_mode[Touch_Panel_Orientation][SET_CUR_VALUE];
-			switch (temp_value) {
-			case PANEL_ORIENTATION_DEGREE_90:
-				temp_value = 1;
-				break;
-			case PANEL_ORIENTATION_DEGREE_270:
-				temp_value = 2;
-				break;
-			default:
-				temp_value = 0;
-				break;
-			}
-
-			data0 &= 0x3F;
-			data0 |= (temp_value << 6);
-			break;
-		case Touch_Aim_Sensitivity:
-			temp_value = xm_intf.touch_mode[Touch_Aim_Sensitivity][SET_CUR_VALUE];
-			data1 &= 0xC7;
-			data1 |= (temp_value << 3);
-			break;
-		case Touch_Tap_Stability:
-			temp_value = xm_intf.touch_mode[Touch_Tap_Stability][SET_CUR_VALUE];
-			data1 &= 0xF8;
-			data1 |= temp_value;
-			break;
-		case Touch_Edge_Filter:
-			temp_value = xm_intf.touch_mode[Touch_Edge_Filter][SET_CUR_VALUE];
-			data1 &= 0x3F;
-			data1 |= (temp_value << 6);
-		case Touch_Expert_Mode:
-			temp_value = xm_intf.touch_mode[Touch_Expert_Mode][SET_CUR_VALUE];
-			break;
-		default:
-			break;
-		};
-	}
-
-	ret = hw_ops->game(goodix_core_data, data0, data1, !!on);
-	if (ret < 0)
-		ts_err(NULL, "send game mode fail");
-
-	return;
-}
-
-static int goodix_set_cur_value(int gtp_mode, int gtp_value)
-{
-	int ret = 0;
-
-	ts_info(NULL, "mode:%d, value:%d", gtp_mode, gtp_value);
-	if (!goodix_core_data || goodix_core_data->init_stage != CORE_INIT_STAGE2) {
-		ts_err(NULL, "initialization not completed!");
-		return 0;
-	}
-
-	if (gtp_mode == Touch_Doubletap_Mode && gtp_value >= 0) {
-		if (gtp_value)
-			goodix_core_data->gesture_type |= GESTURE_DOUBLE_TAP;
-		else
-			goodix_core_data->gesture_type &= ~GESTURE_DOUBLE_TAP;
-
-		ts_info(NULL, "Touch_Doubletap_Mode value [%d]\n",gtp_value );
-		return 0;
-	}
-
-	if (gtp_mode == Touch_Aod_Enable && gtp_value >= 0) {
-		if (gtp_value)
-			goodix_core_data->gesture_type |= GESTURE_SINGLE_TAP;
-		else
-			goodix_core_data->gesture_type &= ~GESTURE_SINGLE_TAP;
-
-		ts_info(NULL, "Touch_Aod_Enable value [%d]\n",gtp_value );
-		return 0;
-	}
-
-	if (gtp_mode < 0 || gtp_mode >= Touch_Mode_NUM) {
-		ts_err(NULL, "gtp mode is error:%d", gtp_mode);
-		return -EINVAL;
-	}
-
-	xm_intf.touch_mode[gtp_mode][SET_CUR_VALUE] = gtp_value;
-
-	if (xm_intf.touch_mode[gtp_mode][SET_CUR_VALUE] >
-			xm_intf.touch_mode[gtp_mode][GET_MAX_VALUE]) {
-		xm_intf.touch_mode[gtp_mode][SET_CUR_VALUE] =
-			xm_intf.touch_mode[gtp_mode][GET_MAX_VALUE];
-	} else if (xm_intf.touch_mode[gtp_mode][SET_CUR_VALUE] <
-			xm_intf.touch_mode[gtp_mode][GET_MIN_VALUE]) {
-		xm_intf.touch_mode[gtp_mode][SET_CUR_VALUE] =
-			xm_intf.touch_mode[gtp_mode][GET_MIN_VALUE];
-	}
-
-	xm_intf.touch_mode[gtp_mode][GET_CUR_VALUE] =
-		xm_intf.touch_mode[gtp_mode][SET_CUR_VALUE];
-	if (gtp_mode <= Touch_Panel_Orientation)
-		queue_work(goodix_core_data->game_wq, &goodix_core_data->game_work);
-
-	return ret;
-}
-
-static int goodix_get_mode_value(int mode, int value_type)
-{
-	int value = -1;
-
-	if (mode < Touch_Mode_NUM && mode >= 0)
-		value = xm_intf.touch_mode[mode][value_type];
-	else
-		ts_err(NULL, "don't support");
-
-	return value;
-}
-
-static int goodix_get_mode_all(int mode, int *value)
-{
-	if (mode < Touch_Mode_NUM && mode >= 0) {
-		value[0] = xm_intf.touch_mode[mode][GET_CUR_VALUE];
-		value[1] = xm_intf.touch_mode[mode][GET_DEF_VALUE];
-		value[2] = xm_intf.touch_mode[mode][GET_MIN_VALUE];
-		value[3] = xm_intf.touch_mode[mode][GET_MAX_VALUE];
-		ts_info(NULL, "mode: %d, value: %d: %d: %d: %d", mode, value[0], value[1], value[2], value[3]);
-	}
-
-	return 0;
-}
-
-static int goodix_reset_mode(int mode)
-{
-	int i = 0;
-	ts_info(NULL, "mode:%d", mode);
-
-	if (mode < Touch_Mode_NUM && mode > 0) {
-		xm_intf.touch_mode[mode][SET_CUR_VALUE] =
-			xm_intf.touch_mode[mode][GET_DEF_VALUE];
-		queue_work(goodix_core_data->game_wq, &goodix_core_data->game_work);
-	} else if (mode == 0) {
-		for (i = 0; i <= Touch_Panel_Orientation; i++) {
-			if (i == Touch_Panel_Orientation)
-				xm_intf.touch_mode[i][SET_CUR_VALUE] =
-					xm_intf.touch_mode[i][SET_CUR_VALUE];
-			else {
-				xm_intf.touch_mode[i][SET_CUR_VALUE] =
-					xm_intf.touch_mode[i][GET_DEF_VALUE];
-				xm_intf.touch_mode[i][GET_CUR_VALUE] =
-					xm_intf.touch_mode[i][SET_CUR_VALUE];
-			}
-		}
-		queue_work(goodix_core_data->game_wq, &goodix_core_data->game_work);
-	}
-
-	return 0;
-}
-
-static void goodix_init_touchmode_data(void)
-{
-	/* Touch Game Mode Switch */
-	xm_intf.touch_mode[Touch_Game_Mode][GET_MAX_VALUE] = 1;
-	xm_intf.touch_mode[Touch_Game_Mode][GET_MIN_VALUE] = 0;
-	xm_intf.touch_mode[Touch_Game_Mode][GET_DEF_VALUE] = 0;
-	xm_intf.touch_mode[Touch_Game_Mode][SET_CUR_VALUE] = 0;
-	xm_intf.touch_mode[Touch_Game_Mode][GET_CUR_VALUE] = 0;
-
-	/* Acitve Mode */
-	xm_intf.touch_mode[Touch_Active_MODE][GET_MAX_VALUE] = 1;
-	xm_intf.touch_mode[Touch_Active_MODE][GET_MIN_VALUE] = 0;
-	xm_intf.touch_mode[Touch_Active_MODE][GET_DEF_VALUE] = 0;
-	xm_intf.touch_mode[Touch_Active_MODE][SET_CUR_VALUE] = 0;
-	xm_intf.touch_mode[Touch_Active_MODE][GET_CUR_VALUE] = 0;
-
-	/* tap sensitivity */
-	xm_intf.touch_mode[Touch_UP_THRESHOLD][GET_MAX_VALUE] = 4;
-	xm_intf.touch_mode[Touch_UP_THRESHOLD][GET_MIN_VALUE] = 0;
-	xm_intf.touch_mode[Touch_UP_THRESHOLD][GET_DEF_VALUE] = 2;
-	xm_intf.touch_mode[Touch_UP_THRESHOLD][SET_CUR_VALUE] = 0;
-	xm_intf.touch_mode[Touch_UP_THRESHOLD][GET_CUR_VALUE] = 0;
-
-	/* latency */
-	xm_intf.touch_mode[Touch_Tolerance][GET_MAX_VALUE] = 4;
-	xm_intf.touch_mode[Touch_Tolerance][GET_MIN_VALUE] = 0;
-	xm_intf.touch_mode[Touch_Tolerance][GET_DEF_VALUE] = 2;
-	xm_intf.touch_mode[Touch_Tolerance][SET_CUR_VALUE] = 0;
-	xm_intf.touch_mode[Touch_Tolerance][GET_CUR_VALUE] = 0;
-
-	/* aim sensitivity */
-	xm_intf.touch_mode[Touch_Aim_Sensitivity][GET_MAX_VALUE] = 4;
-	xm_intf.touch_mode[Touch_Aim_Sensitivity][GET_MIN_VALUE] = 0;
-	xm_intf.touch_mode[Touch_Aim_Sensitivity][GET_DEF_VALUE] = 0;
-	xm_intf.touch_mode[Touch_Aim_Sensitivity][SET_CUR_VALUE] = 0;
-	xm_intf.touch_mode[Touch_Aim_Sensitivity][GET_CUR_VALUE] = 0;
-
-	/* tap stability */
-	xm_intf.touch_mode[Touch_Tap_Stability][GET_MAX_VALUE] = 4;
-	xm_intf.touch_mode[Touch_Tap_Stability][GET_MIN_VALUE] = 0;
-	xm_intf.touch_mode[Touch_Tap_Stability][GET_DEF_VALUE] = 0;
-	xm_intf.touch_mode[Touch_Tap_Stability][SET_CUR_VALUE] = 0;
-	xm_intf.touch_mode[Touch_Tap_Stability][GET_CUR_VALUE] = 0;
-
-	/* edge filter */
-	xm_intf.touch_mode[Touch_Edge_Filter][GET_MAX_VALUE] = 3;
-	xm_intf.touch_mode[Touch_Edge_Filter][GET_MIN_VALUE] = 0;
-	xm_intf.touch_mode[Touch_Edge_Filter][GET_DEF_VALUE] = 2;
-	xm_intf.touch_mode[Touch_Edge_Filter][SET_CUR_VALUE] = 2;
-	xm_intf.touch_mode[Touch_Edge_Filter][GET_CUR_VALUE] = 2;
-
-	/* Orientation */
-	xm_intf.touch_mode[Touch_Panel_Orientation][GET_MAX_VALUE] = 3;
-	xm_intf.touch_mode[Touch_Panel_Orientation][GET_MIN_VALUE] = 0;
-	xm_intf.touch_mode[Touch_Panel_Orientation][GET_DEF_VALUE] = 0;
-	xm_intf.touch_mode[Touch_Panel_Orientation][SET_CUR_VALUE] = 0;
-	xm_intf.touch_mode[Touch_Panel_Orientation][GET_CUR_VALUE] = 0;
-
-	return;
-}
-
-static u8 goodix_panel_vendor_read(void)
-{
-	return goodix_core_data->lockdown_info[0];
-}
-
-static u8 goodix_panel_display_read(void)
-{
-	return goodix_core_data->lockdown_info[1];
-}
-
-static u8 goodix_panel_color_read(void)
-{
-	return goodix_core_data->lockdown_info[2];
-}
-
-static char goodix_touch_vendor_read(void)
-{
-	return '2';
-}
-
-static int goodix_palm_sensor_write(int value)
-{
-	struct goodix_ts_hw_ops *hw_ops = goodix_core_data->hw_ops;
-	int ret = 0;
-
-	ts_info(NULL, "palm sensor value : %d", value);
-	if (!goodix_core_data) {
-		ts_err(NULL, "goodix core data os NULL");
-		return -EINVAL;
-	}
-
-	goodix_core_data->palm_status = value;
-	if (goodix_core_data->work_status == TP_NORMAL)
-		ret = hw_ops->palm_on(goodix_core_data, !!value);
-
-	return ret;
-}
-#endif
-
 /**
  * goodix_ts_probe - called by kernel when Goodix touch
  *  platform driver is added.
@@ -2567,12 +2555,6 @@ static int goodix_ts_probe(struct platform_device *pdev)
 	int ret;
 
 	ts_info(bus_interface->dev, "%s IN", __func__);
-
-#ifdef GOODIX_NOTHING_TOUCHFEATURE
-	/* nothing_touch must have probed first, or registration is skipped */
-	if (!nothing_touch_ready())
-		return -EPROBE_DEFER;
-#endif
 
 	if (IS_ENABLED(CONFIG_OF) && bus_interface->dev->of_node) {
 		/* parse devicetree property */
@@ -2662,23 +2644,24 @@ static int goodix_ts_probe(struct platform_device *pdev)
 
 #ifdef GOODIX_NOTHING_TOUCHFEATURE
 	core_data->game_wq = alloc_workqueue("gtp-game-queue",
-				WQ_UNBOUND | WQ_HIGHPRI, 1);
+					     WQ_UNBOUND | WQ_HIGHPRI, 1);
 	if (!core_data->game_wq)
 		ts_err(NULL, "goodix cannot create game work thread");
 	INIT_WORK(&core_data->game_work, goodix_set_game_work);
-	memset(&xm_intf, 0x00, sizeof(struct nothing_touch_interface));
-	xm_intf.setModeValue = goodix_set_cur_value;
-	xm_intf.getModeValue = goodix_get_mode_value;
-	xm_intf.resetMode = goodix_reset_mode;
-	xm_intf.getModeAll = goodix_get_mode_all;
-	xm_intf.panel_display_read = goodix_panel_display_read;
-	xm_intf.panel_vendor_read = goodix_panel_vendor_read;
-	xm_intf.panel_color_read = goodix_panel_color_read;
-	xm_intf.touch_vendor_read = goodix_touch_vendor_read;
-	xm_intf.palm_sensor_write = goodix_palm_sensor_write;
 
-	nothingtouch_register_modedata(0, &xm_intf);
+	memset(&nt_intf, 0x00, sizeof(struct nothing_touch_interface));
+	nt_intf.setModeValue = goodix_set_cur_value;
+	nt_intf.getModeValue = goodix_get_mode_value;
+	nt_intf.resetMode = goodix_reset_mode;
+	nt_intf.getModeAll = goodix_get_mode_all;
+	nt_intf.panel_display_read = goodix_panel_display_read;
+	nt_intf.panel_vendor_read = goodix_panel_vendor_read;
+	nt_intf.panel_color_read = goodix_panel_color_read;
+	nt_intf.touch_vendor_read = goodix_touch_vendor_read;
+	nt_intf.palm_sensor_write = goodix_palm_sensor_write;
+
 	goodix_init_touchmode_data();
+	nothingtouch_register_modedata(0, &nt_intf);
 #endif
 
 	device_init_wakeup(&pdev->dev, 1);
@@ -2695,7 +2678,9 @@ static int goodix_ts_probe(struct platform_device *pdev)
 	return 0;
 
 err_class_create:
+#ifndef GOODIX_NOTHING_TOUCHFEATURE
 	class_destroy(core_data->goodix_tp_class);
+#endif
 	core_data->goodix_tp_class = NULL;
 
 err_out:
@@ -2720,6 +2705,13 @@ static int goodix_ts_remove(struct platform_device *pdev)
 
 	if (core_data->init_stage >= CORE_INIT_STAGE2) {
 		hw_ops->irq_enable(core_data, false);
+#ifdef GOODIX_NOTHING_TOUCHFEATURE
+		if (core_data->game_wq) {
+			cancel_work_sync(&core_data->game_work);
+			destroy_workqueue(core_data->game_wq);
+			core_data->game_wq = NULL;
+		}
+#endif
 #ifdef CONFIG_DRM_PANEL
 		if (core_data->notifier_cookie) {
 			panel_event_notifier_unregister(core_data->notifier_cookie);

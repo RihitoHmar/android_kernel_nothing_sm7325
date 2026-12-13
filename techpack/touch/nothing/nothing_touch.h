@@ -20,24 +20,23 @@
 #include <linux/platform_device.h>
 #include <linux/poll.h>
 #include <linux/slab.h>
+#include <linux/mempolicy.h>
+#include <linux/dma-mapping.h>
 #include <linux/export.h>
 #include <linux/rtc.h>
 #include <linux/seq_file.h>
+#include <linux/spinlock.h>
+#include <linux/mutex.h>
 
 /* CUR, DEFAULT, MIN, MAX */
-#define VALUE_TYPE_SIZE 6
-#define MAX_BUF_SIZE 256
-#define BTN_INFO 0x152
-#define MAX_TOUCH_ID 10
+#define NOTHING_TOUCH_VALUE_TYPE_SIZE 6
+#define NOTHING_TOUCH_GRIP_SIZE 9
+#define NOTHING_TOUCH_MAX_BUF 256
+#define NOTHING_TOUCH_BTN_INFO 0x152
+#define NOTHING_TOUCH_MAX_TOUCH_ID 10
+#define NOTHING_TOUCH_RAW_BUF_NUM 4
 
-enum nothing_suspend_state {
-	NOTHING_TOUCH_RESUME = 0,
-	NOTHING_TOUCH_SUSPEND,
-	NOTHING_TOUCH_LP1,
-	NOTHING_TOUCH_LP2,
-};
-
-enum MODE_CMD {
+enum nothing_touch_value_type {
 	SET_CUR_VALUE = 0,
 	GET_CUR_VALUE,
 	GET_DEF_VALUE,
@@ -48,39 +47,44 @@ enum MODE_CMD {
 	SET_LONG_VALUE,
 };
 
-enum MODE_TYPE {
-	Touch_Game_Mode			= 0,
-	Touch_Active_MODE		= 1,
-	Touch_UP_THRESHOLD		= 2,
-	Touch_Tolerance			= 3,
-	Touch_Aim_Sensitivity		= 4,
-	Touch_Tap_Stability		= 5,
-	Touch_Expert_Mode		= 6,
-	Touch_Edge_Filter		= 7,
-	Touch_Panel_Orientation		= 8,
-	Touch_Report_Rate		= 9,
-	Touch_Fod_Enable		= 10,
-	Touch_Aod_Enable		= 11,
-	Touch_Resist_RF			= 12,
-	Touch_Idle_Time			= 13,
-	Touch_Doubletap_Mode		= 14,
-	Touch_Grip_Mode			= 15,
-	Touch_FodIcon_Enable		= 16,
-	Touch_Nonui_Mode		= 17,
-	Touch_Debug_Level		= 18,
-	Touch_Power_Status		= 19,
-	Touch_Mode_NUM			= 20,
+enum nothing_touch_mode_type {
+	Touch_Game_Mode = 0,
+	Touch_Active_MODE = 1,
+	Touch_UP_THRESHOLD = 2,
+	Touch_Tolerance = 3,
+	Touch_Aim_Sensitivity = 4,
+	Touch_Tap_Stability = 5,
+	Touch_Expert_Mode = 6,
+	Touch_Edge_Filter = 7,
+	Touch_Panel_Orientation = 8,
+	Touch_Report_Rate = 9,
+	Touch_Fod_Enable = 10,
+	Touch_Aod_Enable = 11,
+	Touch_Resist_RF = 12,
+	Touch_Idle_Time = 13,
+	Touch_Doubletap_Mode = 14,
+	Touch_Grip_Mode = 15,
+	Touch_Power_Status = 19,
+	Touch_Mode_NUM = 20,
 };
 
+#define VALUE_TYPE_SIZE     NOTHING_TOUCH_VALUE_TYPE_SIZE
+#define VALUE_GRIP_SIZE     NOTHING_TOUCH_GRIP_SIZE
+#define MAX_BUF_SIZE        NOTHING_TOUCH_MAX_BUF
+#define BTN_INFO            NOTHING_TOUCH_BTN_INFO
+#define MAX_TOUCH_ID        NOTHING_TOUCH_MAX_TOUCH_ID
+#define RAW_BUF_NUM         NOTHING_TOUCH_RAW_BUF_NUM
+#define NOTHING_TOUCH_MODE_COUNT Touch_Mode_NUM
+
 struct nothing_touch_interface {
-	int thp_cmd_buf[MAX_BUF_SIZE];
+	int thp_cmd_buf[NOTHING_TOUCH_MAX_BUF];
 	int thp_cmd_size;
-	int touch_mode[Touch_Mode_NUM][VALUE_TYPE_SIZE];
-	int (*setModeValue)(int Mode, int value);
-	int (*setModeLongValue)(int Mode, int value_len, int *value);
-	int (*getModeValue)(int Mode, int value_type);
-	int (*getModeAll)(int Mode, int *modevalue);
-	int (*resetMode)(int Mode);
+	int touch_mode[Touch_Mode_NUM][NOTHING_TOUCH_VALUE_TYPE_SIZE];
+	int (*setModeValue)(int mode, int value);
+	int (*setModeLongValue)(int mode, int value_len, int *value);
+	int (*getModeValue)(int mode, int value_type);
+	int (*getModeAll)(int mode, int *modevalue);
+	int (*resetMode)(int mode);
 	int (*prox_sensor_read)(void);
 	int (*prox_sensor_write)(int on);
 	int (*palm_sensor_read)(void);
@@ -116,62 +120,57 @@ struct nothing_touch {
 	struct mutex mutex;
 	struct mutex palm_mutex;
 	struct mutex prox_mutex;
-	struct mutex fod_press_status_mutex;
 	wait_queue_head_t wait_queue;
 };
 
-#define LAST_TOUCH_EVENTS_MAX 512
+#define NOTHING_LAST_TOUCH_EVENTS_MAX 512
+#define LAST_TOUCH_EVENTS_MAX NOTHING_LAST_TOUCH_EVENTS_MAX
 
-enum touch_state {
+enum nothing_touch_state {
 	EVENT_INIT,
 	EVENT_DOWN,
 	EVENT_UP,
 };
 
-struct touch_event {
+struct nothing_touch_event {
 	u32 slot;
-	enum touch_state state;
+	enum nothing_touch_state state;
 	struct timespec64 touch_time;
 };
 
-struct last_touch_event {
+struct nothing_last_touch_event {
 	int head;
-	struct touch_event touch_event_buf[LAST_TOUCH_EVENTS_MAX];
+	struct nothing_touch_event touch_event_buf[NOTHING_LAST_TOUCH_EVENTS_MAX];
 };
 
 struct nothing_touch_pdata {
 	struct nothing_touch *device;
 	struct nothing_touch_interface *touch_data[2];
 	int suspend_state;
+	dma_addr_t phy_base;
+	int raw_head;
+	int raw_tail;
+	int raw_len;
+	unsigned int *raw_buf[NOTHING_TOUCH_RAW_BUF_NUM];
+	unsigned int *raw_data;
+	spinlock_t raw_lock;
 	int palm_value;
 	bool palm_changed;
 	int prox_value;
 	bool prox_changed;
-	const char *name;
-	int fod_press_status_value;
 	struct proc_dir_entry *last_touch_events_proc;
-	struct last_touch_event *last_touch_events;
+	struct nothing_last_touch_event *last_touch_events;
 };
 
 struct nothing_touch *nothing_touch_dev_get(int minor);
 
-extern bool nothing_touch_ready(void);
-
 extern struct class *get_nothing_touch_class(void);
 
-extern struct device *get_nothing_touch_dev(void);
+extern int update_nothing_palm_sensor_value(int value);
 
-extern int update_palm_sensor_value(int value);
+extern int update_nothing_prox_sensor_value(int value);
 
-extern int update_prox_sensor_value(int value);
-
-extern int nothingtouch_register_modedata(int touchId,
+extern int nothingtouch_register_modedata(int touch_id,
 					  struct nothing_touch_interface *data);
-
-extern int update_fod_press_status(int value);
-
-extern int nothing_touch_set_suspend_state(int state);
-
-extern void last_touch_events_collect(int slot, int state);
 
 #endif /* __NOTHING_TOUCH_H */

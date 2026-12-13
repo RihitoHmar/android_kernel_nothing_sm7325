@@ -1365,8 +1365,10 @@ static int brl_event_handler(struct goodix_ts_core *cd,
 		       GOODIX_GESTURE_DATA_LEN);
 	}
 
+#ifdef GOODIX_NOTHING_TOUCHFEATURE
 	if (cd->palm_status)
-		update_palm_sensor_value((int)(pre_buf[2] & GOODIX_LARGETOUCH_EVENT));
+		update_palm_sensor_value(!!(pre_buf[2] & GOODIX_LARGETOUCH_EVENT));
+#endif
 
 	return 0;
 }
