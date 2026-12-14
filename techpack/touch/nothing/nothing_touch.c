@@ -1,903 +1,873 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include <linux/version.h>
+#include <linux/rtc.h>
+#include <linux/timekeeping.h>
 #include "nothing_touch.h"
 
-static struct nothing_touch_pdata *touch_pdata;
-static struct nothing_touch *nothing_touch_device;
-static struct nothing_touch nothing_touch_dev;
+#define NT_MISC_NAME	"nothing-touch"
+#define NT_CLASS_NAME	"touch"
+#define NT_DEVICE_NAME	"touch_dev"
+#define NT_PROC_NAME	"last_touch_events"
 
-#define RAW_SIZE (PAGE_SIZE * 12)
+#define NT_BUF		NOTHING_TOUCH_MAX_BUF_SIZE
+#define NT_RAW_SIZE	(PAGE_SIZE * 12)
 
-static int nothing_touch_dev_open(struct inode *inode, struct file *file)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
+#define nt_class_create(name)	class_create(name)
+#else
+#define nt_class_create(name)	class_create(THIS_MODULE, name)
+#endif
+
+static struct nothing_touch_interface nt_iface[2];
+static struct nothing_last_touch_event nt_events;
+static bool nt_ready;
+
+static struct nothing_touch nt_dev = {
+	.misc_dev = {
+		.minor = MISC_DYNAMIC_MINOR,
+		.name = NT_MISC_NAME,
+	},
+	.mutex = __MUTEX_INITIALIZER(nt_dev.mutex),
+	.palm_mutex = __MUTEX_INITIALIZER(nt_dev.palm_mutex),
+	.prox_mutex = __MUTEX_INITIALIZER(nt_dev.prox_mutex),
+	.gesture_single_tap_mutex =
+		__MUTEX_INITIALIZER(nt_dev.gesture_single_tap_mutex),
+	.gesture_double_tap_mutex =
+		__MUTEX_INITIALIZER(nt_dev.gesture_double_tap_mutex),
+	.fod_press_status_mutex =
+		__MUTEX_INITIALIZER(nt_dev.fod_press_status_mutex),
+	.wait_queue = __WAIT_QUEUE_HEAD_INITIALIZER(nt_dev.wait_queue),
+};
+
+static struct nothing_touch_pdata nt_pdata = {
+	.device = &nt_dev,
+	.touch_data = { &nt_iface[0], &nt_iface[1] },
+	.raw_lock = __SPIN_LOCK_UNLOCKED(nt_pdata.raw_lock),
+	.last_touch_events = &nt_events,
+};
+
+static void nt_notify(const char *name)
 {
-	struct nothing_touch *dev = NULL;
-	int i = MINOR(inode->i_rdev);
-	struct nothing_touch_pdata *touch_pdata;
+	if (nt_dev.dev)
+		sysfs_notify(&nt_dev.dev->kobj, NULL, name);
+}
 
-	pr_info("%s\n", __func__);
-	dev = nothing_touch_dev_get(i);
-	if (!dev) {
-		pr_err("%s cant get dev\n", __func__);
-		return -ENOMEM;
+static void nt_notify_cmd(struct nothing_touch_interface *td, int size)
+{
+	td->thp_cmd_size = size;
+	nt_notify("touch_thp_cmd");
+}
+
+static void nt_raw_free(void)
+{
+	int i;
+
+	kfree(nt_pdata.raw_data);
+	nt_pdata.raw_data = NULL;
+	for (i = 0; i < NOTHING_TOUCH_RAW_BUF_NUM; i++) {
+		kfree(nt_pdata.raw_buf[i]);
+		nt_pdata.raw_buf[i] = NULL;
 	}
-	touch_pdata = dev_get_drvdata(dev->dev);
+}
 
-	file->private_data = touch_pdata;
+/* caller holds nt_dev.mutex */
+static int nt_raw_alloc(void)
+{
+	unsigned int *data;
+	int i;
+
+	if (nt_pdata.raw_data)
+		return 0;
+
+	for (i = 0; i < NOTHING_TOUCH_RAW_BUF_NUM; i++) {
+		nt_pdata.raw_buf[i] = kzalloc(NT_RAW_SIZE, GFP_KERNEL);
+		if (!nt_pdata.raw_buf[i])
+			goto err;
+	}
+	data = kzalloc(NT_RAW_SIZE, GFP_KERNEL);
+	if (!data)
+		goto err;
+
+	nt_pdata.raw_head = 0;
+	nt_pdata.raw_tail = 0;
+	nt_pdata.raw_len = 0;
+	nt_pdata.phy_base = virt_to_phys(data);
+	nt_pdata.raw_data = data;
+	return 0;
+err:
+	nt_raw_free();
+	return -ENOMEM;
+}
+
+struct nothing_touch *nothing_touch_dev_get(int minor)
+{
+	if (nt_dev.misc_dev.minor == minor)
+		return &nt_dev;
+	return NULL;
+}
+EXPORT_SYMBOL_GPL(nothing_touch_dev_get);
+
+static int nt_open(struct inode *inode, struct file *file)
+{
+	if (!nothing_touch_dev_get(iminor(inode)))
+		return -ENODEV;
+
+	file->private_data = &nt_pdata;
 	return 0;
 }
 
-static ssize_t nothing_touch_dev_read(struct file *file, char __user *buf,
-				      size_t count, loff_t *pos)
+static int nt_release(struct inode *inode, struct file *file)
 {
 	return 0;
 }
 
-static ssize_t nothing_touch_dev_write(struct file *file, const char __user *buf,
-				       size_t count, loff_t *pos)
+static ssize_t nt_read(struct file *file, char __user *buf, size_t count,
+		       loff_t *pos)
 {
 	return 0;
 }
 
-static unsigned int nothing_touch_dev_poll(struct file *file, poll_table *wait)
+static ssize_t nt_write(struct file *file, const char __user *buf,
+			size_t count, loff_t *pos)
 {
 	return 0;
 }
 
-static long nothing_touch_dev_ioctl(struct file *file, unsigned int cmd,
-				    unsigned long arg)
+static __poll_t nt_poll(struct file *file, poll_table *wait)
 {
-	int ret = -EINVAL;
-	int buf[NOTHING_TOUCH_MAX_BUF] = { 0, };
+	return 0;
+}
+
+static long nt_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
 	struct nothing_touch_pdata *pdata = file->private_data;
 	void __user *argp = (void __user *)arg;
-	struct nothing_touch_interface *touch_data = NULL;
-	struct nothing_touch *dev = pdata->device;
+	struct nothing_touch_interface *td;
+	int buf[NT_BUF] = { 0 };
 	int user_cmd = _IOC_NR(cmd);
+	int touch_id, len;
+	long ret = 0;
 
-	mutex_lock(&dev->mutex);
-	ret = copy_from_user(&buf, (int __user *)argp, sizeof(buf));
-	if (buf[0] < 0 || buf[0] > 1) {
-		pr_err("%s invalid param\n", __func__);
-		mutex_unlock(&dev->mutex);
+	if (!pdata)
+		return -ENODEV;
+
+	if (copy_from_user(buf, argp, sizeof(buf)))
+		return -EFAULT;
+
+	touch_id = buf[0];
+	if (touch_id < 0 || touch_id > 1) {
+		pr_err("%s: invalid touch id %d\n", __func__, touch_id);
 		return -EINVAL;
 	}
+	td = pdata->touch_data[touch_id];
 
-	touch_data = pdata->touch_data[buf[0]];
-	if (!pdata || !touch_data || !dev) {
-		pr_err("%s invalid memory\n", __func__);
-		mutex_unlock(&dev->mutex);
-		return -ENOMEM;
-	}
+	pr_debug("%s: cmd:%d touchId:%d mode:%d value:%d\n", __func__,
+		 user_cmd, touch_id, buf[1], buf[2]);
 
-	pr_info("%s cmd:%d, touchId:%d, mode:%d, value:%d\n", __func__,
-		user_cmd, buf[0], buf[1], buf[2]);
+	mutex_lock(&nt_dev.mutex);
 
 	switch (user_cmd) {
-	case SET_CUR_VALUE:
-		if (touch_data->setModeValue)
-			buf[0] = touch_data->setModeValue(buf[1], buf[2]);
-		break;
 	case GET_CUR_VALUE:
 	case GET_DEF_VALUE:
 	case GET_MIN_VALUE:
 	case GET_MAX_VALUE:
-		if (touch_data->getModeValue)
-			buf[0] = touch_data->getModeValue(buf[1], user_cmd);
+		if (td->getModeValue)
+			buf[0] = td->getModeValue(buf[1], user_cmd);
 		break;
-	case RESET_MODE:
-		if (touch_data->resetMode)
-			buf[0] = touch_data->resetMode(buf[1]);
+
+	case SET_CUR_VALUE:
+		if (td->setModeValue)
+			buf[0] = td->setModeValue(buf[1], buf[2]);
+		td->thp_cmd_buf[0] = user_cmd;
+		td->thp_cmd_buf[1] = touch_id;
+		td->thp_cmd_buf[2] = buf[1];
+		td->thp_cmd_buf[3] = buf[2];
+		nt_notify_cmd(td, 4);
 		break;
-	case GET_MODE_VALUE:
-		if (touch_data->getModeValue)
-			ret = touch_data->getModeAll(buf[1], buf);
-		break;
+
 	case SET_LONG_VALUE:
-		if (touch_data->setModeLongValue && buf[2] <= NOTHING_TOUCH_MAX_BUF)
-			ret = touch_data->setModeLongValue(buf[1], buf[2],
-							   &buf[3]);
+		len = buf[2];
+
+		if (len < 0 || len > NT_BUF - 4) {
+			ret = -EINVAL;
+			break;
+		}
+		if (td->setModeLongValue)
+			ret = td->setModeLongValue(buf[1], len, &buf[3]);
+		td->thp_cmd_buf[0] = user_cmd;
+		td->thp_cmd_buf[1] = touch_id;
+		td->thp_cmd_buf[2] = buf[1];
+		td->thp_cmd_buf[3] = len;
+		memcpy(&td->thp_cmd_buf[4], &buf[3], sizeof(int) * len);
+		nt_notify_cmd(td, 4 + len);
 		break;
+
+	case RESET_MODE:
+		if (td->resetMode)
+			buf[0] = td->resetMode(buf[1]);
+		td->thp_cmd_buf[0] = user_cmd;
+		td->thp_cmd_buf[1] = touch_id;
+		td->thp_cmd_buf[2] = buf[1];
+		nt_notify_cmd(td, 3);
+		break;
+
+	case GET_MODE_VALUE:
+		if (td->getModeAll)
+			ret = td->getModeAll(buf[1], buf);
+		break;
+
 	default:
-		pr_err("%s don't support mode\n", __func__);
+		pr_err("%s: unsupported cmd %d\n", __func__, user_cmd);
 		ret = -EINVAL;
 		break;
 	}
 
-	if (user_cmd == SET_CUR_VALUE) {
-		touch_data->thp_cmd_buf[0] = user_cmd;
-		touch_data->thp_cmd_buf[1] = buf[0];
-		touch_data->thp_cmd_buf[2] = buf[1];
-		touch_data->thp_cmd_buf[3] = buf[2];
-		touch_data->thp_cmd_size = 4;
-		sysfs_notify(&nothing_touch_device->dev->kobj, NULL,
-			     "touch_thp_cmd");
-	} else if (user_cmd == SET_LONG_VALUE) {
-		touch_data->thp_cmd_buf[0] = user_cmd;
-		touch_data->thp_cmd_buf[1] = buf[0];
-		touch_data->thp_cmd_buf[2] = buf[1];
-		touch_data->thp_cmd_buf[3] = buf[2];
-		memcpy(&(touch_data->thp_cmd_buf[4]), &buf[3],
-		       sizeof(int) * buf[2]);
-		touch_data->thp_cmd_size = 4 + buf[2];
-		sysfs_notify(&nothing_touch_device->dev->kobj, NULL,
-			     "touch_thp_cmd");
-	} else if (user_cmd == RESET_MODE) {
-		touch_data->thp_cmd_buf[0] = user_cmd;
-		touch_data->thp_cmd_buf[1] = buf[0];
-		touch_data->thp_cmd_buf[2] = buf[1];
-		touch_data->thp_cmd_size = 3;
-		sysfs_notify(&nothing_touch_device->dev->kobj, NULL,
-			     "touch_thp_cmd");
-	}
-
 	if (ret >= 0)
-		ret = copy_to_user((int __user *)argp, &buf, sizeof(buf));
+		ret = copy_to_user(argp, buf, sizeof(buf)) ? -EFAULT : 0;
 	else
-		pr_err("%s can't get data from touch driver\n", __func__);
+		pr_err("%s: cmd %d failed: %ld\n", __func__, user_cmd, ret);
 
-	mutex_unlock(&dev->mutex);
-
+	mutex_unlock(&nt_dev.mutex);
 	return ret;
 }
 
-static int nothing_touch_dev_mmap(struct file *file, struct vm_area_struct *vma)
+static int nt_mmap(struct file *file, struct vm_area_struct *vma)
 {
 	struct nothing_touch_pdata *pdata = file->private_data;
-	unsigned long start = vma->vm_start;
 	unsigned long size = vma->vm_end - vma->vm_start;
-	unsigned long offset = vma->vm_pgoff << PAGE_SHIFT;
-	unsigned long page;
-	unsigned long pos;
+	unsigned long off = vma->vm_pgoff << PAGE_SHIFT;
+	int ret;
 
-	if (!pdata) {
-		pr_err("%s invalid memory\n", __func__);
-		return -ENOMEM;
-	}
+	if (!pdata)
+		return -ENODEV;
 
-	pos = (unsigned long)pdata->phy_base + offset;
-	page = pos >> PAGE_SHIFT;
+	mutex_lock(&nt_dev.mutex);
+	ret = nt_raw_alloc();
+	mutex_unlock(&nt_dev.mutex);
+	if (ret)
+		return ret;
 
-	if (remap_pfn_range(vma, start, page, size, PAGE_SHARED))
+	if (off >= NT_RAW_SIZE || size > NT_RAW_SIZE - off)
+		return -EINVAL;
+
+	if (remap_pfn_range(vma, vma->vm_start,
+			    (pdata->phy_base + off) >> PAGE_SHIFT, size,
+			    vma->vm_page_prot))
 		return -EAGAIN;
-	else
-		pr_info("%s remap_pfn_range %u, size:%ld, success\n", __func__,
-			(unsigned int)page, size);
 
 	return 0;
 }
 
-static int nothing_touch_dev_release(struct inode *inode, struct file *file)
-{
-	return 0;
-}
-
-static const struct file_operations nothingtouch_dev_fops = {
-	.owner = THIS_MODULE,
-	.open = nothing_touch_dev_open,
-	.read = nothing_touch_dev_read,
-	.write = nothing_touch_dev_write,
-	.poll = nothing_touch_dev_poll,
-	.mmap = nothing_touch_dev_mmap,
-	.unlocked_ioctl = nothing_touch_dev_ioctl,
-	.compat_ioctl = nothing_touch_dev_ioctl,
-	.release = nothing_touch_dev_release,
-	.llseek = no_llseek,
+static const struct file_operations nt_fops = {
+	.owner		= THIS_MODULE,
+	.open		= nt_open,
+	.read		= nt_read,
+	.write		= nt_write,
+	.poll		= nt_poll,
+	.mmap		= nt_mmap,
+	.unlocked_ioctl	= nt_ioctl,
+	.compat_ioctl	= nt_ioctl,
+	.release	= nt_release,
+	.llseek		= noop_llseek,
 };
-
-static struct nothing_touch nothing_touch_dev = {
-	.misc_dev = {
-		.minor = MISC_DYNAMIC_MINOR,
-		.name = "nothing-touch",
-		.fops = &nothingtouch_dev_fops,
-		.parent = NULL,
-	},
-	.mutex = __MUTEX_INITIALIZER(nothing_touch_dev.mutex),
-	.palm_mutex = __MUTEX_INITIALIZER(nothing_touch_dev.palm_mutex),
-	.prox_mutex = __MUTEX_INITIALIZER(nothing_touch_dev.prox_mutex),
-	.wait_queue = __WAIT_QUEUE_HEAD_INITIALIZER(nothing_touch_dev.wait_queue),
-};
-
-struct nothing_touch *nothing_touch_dev_get(int minor)
-{
-	if (nothing_touch_dev.misc_dev.minor == minor)
-		return &nothing_touch_dev;
-	else
-		return NULL;
-}
-EXPORT_SYMBOL_GPL(nothing_touch_dev_get);
 
 struct class *get_nothing_touch_class(void)
 {
-	return nothing_touch_dev.class;
+	return nt_dev.class;
 }
 EXPORT_SYMBOL_GPL(get_nothing_touch_class);
+
+struct device *get_nothing_touch_dev(void)
+{
+	return nt_dev.dev;
+}
+EXPORT_SYMBOL_GPL(get_nothing_touch_dev);
+
+bool nothing_touch_ready(void)
+{
+	return nt_ready;
+}
+EXPORT_SYMBOL_GPL(nothing_touch_ready);
 
 int nothingtouch_register_modedata(int touch_id,
 				   struct nothing_touch_interface *data)
 {
-	struct nothing_touch_interface *touch_data = NULL;
+	struct nothing_touch_interface *td;
 
-	if (!touch_pdata)
-		return -ENOMEM;
+	if (!data || touch_id < 0 || touch_id > 1)
+		return -EINVAL;
 
-	touch_data = touch_pdata->touch_data[touch_id];
-	pr_info("%s\n", __func__);
+	td = nt_pdata.touch_data[touch_id];
 
-	mutex_lock(&nothing_touch_dev.mutex);
+	mutex_lock(&nt_dev.mutex);
 
-	if (data->setModeValue)
-		touch_data->setModeValue = data->setModeValue;
-	if (data->getModeValue)
-		touch_data->getModeValue = data->getModeValue;
-	if (data->resetMode)
-		touch_data->resetMode = data->resetMode;
-	if (data->getModeAll)
-		touch_data->getModeAll = data->getModeAll;
-	if (data->setModeLongValue)
-		touch_data->setModeLongValue = data->setModeLongValue;
-	if (data->palm_sensor_read)
-		touch_data->palm_sensor_read = data->palm_sensor_read;
-	if (data->enable_touch_raw)
-		touch_data->enable_touch_raw = data->enable_touch_raw;
-	if (data->enable_touch_delta)
-		touch_data->enable_touch_delta = data->enable_touch_delta;
-	if (data->get_touch_rx_num)
-		touch_data->get_touch_rx_num = data->get_touch_rx_num;
-	if (data->get_touch_tx_num)
-		touch_data->get_touch_tx_num = data->get_touch_tx_num;
-	if (data->get_touch_x_resolution)
-		touch_data->get_touch_x_resolution =
-			data->get_touch_x_resolution;
-	if (data->get_touch_y_resolution)
-		touch_data->get_touch_y_resolution =
-			data->get_touch_y_resolution;
-	if (data->palm_sensor_write)
-		touch_data->palm_sensor_write = data->palm_sensor_write;
-	if (data->prox_sensor_read)
-		touch_data->prox_sensor_read = data->prox_sensor_read;
-	if (data->prox_sensor_write)
-		touch_data->prox_sensor_write = data->prox_sensor_write;
-	if (data->panel_vendor_read)
-		touch_data->panel_vendor_read = data->panel_vendor_read;
-	if (data->panel_color_read)
-		touch_data->panel_color_read = data->panel_color_read;
-	if (data->panel_display_read)
-		touch_data->panel_display_read = data->panel_display_read;
-	if (data->touch_vendor_read)
-		touch_data->touch_vendor_read = data->touch_vendor_read;
+#define NT_COPY_CB(f)	do { if (data->f) td->f = data->f; } while (0)
+	NT_COPY_CB(setModeValue);
+	NT_COPY_CB(setModeLongValue);
+	NT_COPY_CB(getModeValue);
+	NT_COPY_CB(getModeAll);
+	NT_COPY_CB(resetMode);
+	NT_COPY_CB(prox_sensor_read);
+	NT_COPY_CB(prox_sensor_write);
+	NT_COPY_CB(palm_sensor_read);
+	NT_COPY_CB(palm_sensor_write);
+	NT_COPY_CB(get_touch_rx_num);
+	NT_COPY_CB(get_touch_tx_num);
+	NT_COPY_CB(get_touch_x_resolution);
+	NT_COPY_CB(get_touch_y_resolution);
+	NT_COPY_CB(get_touch_super_resolution_factor);
+	NT_COPY_CB(enable_touch_raw);
+	NT_COPY_CB(enable_clicktouch_raw);
+	NT_COPY_CB(enable_touch_delta);
+	NT_COPY_CB(panel_vendor_read);
+	NT_COPY_CB(panel_color_read);
+	NT_COPY_CB(panel_display_read);
+	NT_COPY_CB(touch_vendor_read);
+#undef NT_COPY_CB
 
-	mutex_unlock(&nothing_touch_dev.mutex);
-
+	mutex_unlock(&nt_dev.mutex);
+	pr_info("%s: touch %d registered\n", __func__, touch_id);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(nothingtouch_register_modedata);
 
-int update_nothing_palm_sensor_value(int value)
+int nothing_touch_set_suspend_state(int state)
 {
-	struct nothing_touch *dev = NULL;
-
-	mutex_lock(&nothing_touch_dev.palm_mutex);
-
-	if (!touch_pdata) {
-		mutex_unlock(&nothing_touch_dev.palm_mutex);
+	if (!nt_ready)
 		return -ENODEV;
-	}
 
-	dev = touch_pdata->device;
-
-	if (value != touch_pdata->palm_value) {
-		pr_info("%s value: %d\n", __func__, value);
-		touch_pdata->palm_value = value;
-		touch_pdata->palm_changed = true;
-		sysfs_notify(&nothing_touch_dev.dev->kobj, NULL, "palm_sensor");
-	}
-
-	mutex_unlock(&nothing_touch_dev.palm_mutex);
-
+	nt_pdata.suspend_state = state;
+	nt_notify("suspend_state");
 	return 0;
 }
-EXPORT_SYMBOL_GPL(update_nothing_palm_sensor_value);
+EXPORT_SYMBOL_GPL(nothing_touch_set_suspend_state);
 
-int update_nothing_prox_sensor_value(int value)
+int update_palm_sensor_value(int value)
 {
-	mutex_lock(&nothing_touch_dev.prox_mutex);
-
-	if (!touch_pdata) {
-		mutex_unlock(&nothing_touch_dev.prox_mutex);
+	if (!nt_ready)
 		return -ENODEV;
+
+	mutex_lock(&nt_dev.palm_mutex);
+	if (value != nt_pdata.palm_value) {
+		pr_info("%s: value:%d\n", __func__, value);
+		nt_pdata.palm_value = value;
+		nt_pdata.palm_changed = true;
+		nt_notify("palm_sensor");
 	}
-
-	if (value != touch_pdata->prox_value) {
-		pr_info("%s value: %d\n", __func__, value);
-		touch_pdata->prox_value = value;
-		touch_pdata->prox_changed = true;
-		sysfs_notify(&nothing_touch_dev.dev->kobj, NULL, "prox_sensor");
-	}
-
-	mutex_unlock(&nothing_touch_dev.prox_mutex);
-
+	mutex_unlock(&nt_dev.palm_mutex);
 	return 0;
 }
-EXPORT_SYMBOL_GPL(update_nothing_prox_sensor_value);
+EXPORT_SYMBOL_GPL(update_palm_sensor_value);
 
-static ssize_t enable_touchraw_show(struct device *dev,
-				    struct device_attribute *attr, char *buf)
+int update_prox_sensor_value(int value)
 {
-	struct nothing_touch_interface *touch_data = NULL;
+	if (!nt_ready)
+		return -ENODEV;
 
-	if (!touch_pdata)
-		return -ENOMEM;
-
-	touch_data = touch_pdata->touch_data[0];
-
-	return snprintf(buf, PAGE_SIZE, "%d\n", touch_data->is_enable_touchraw);
-}
-
-static ssize_t enable_touchraw_store(struct device *dev,
-				     struct device_attribute *attr,
-				     const char *buf, size_t count)
-{
-	struct nothing_touch_interface *touch_data = NULL;
-	unsigned int input;
-
-	if (!touch_pdata)
-		return -ENOMEM;
-
-	touch_data = touch_pdata->touch_data[0];
-
-	if (sscanf(buf, "%d", &input) < 0)
-		return -EINVAL;
-
-	pr_info("%s,%d\n", __func__, input);
-	if (touch_data->enable_touch_raw)
-		touch_data->enable_touch_raw(!!input);
-
-	touch_data->is_enable_touchraw = !!input;
-	touch_pdata->raw_tail = 0;
-	touch_pdata->raw_head = 0;
-
-	return count;
-}
-
-static ssize_t enable_touchdelta_show(struct device *dev,
-				      struct device_attribute *attr, char *buf)
-{
-	struct nothing_touch_interface *touch_data = NULL;
-
-	if (!touch_pdata)
-		return -ENOMEM;
-
-	touch_data = touch_pdata->touch_data[0];
-
-	return snprintf(buf, PAGE_SIZE, "%d\n",
-			touch_data->is_enable_touchdelta);
-}
-
-static ssize_t enable_touchdelta_store(struct device *dev,
-				       struct device_attribute *attr,
-				       const char *buf, size_t count)
-{
-	struct nothing_touch_interface *touch_data = NULL;
-	unsigned int input;
-
-	if (!touch_pdata)
-		return -ENOMEM;
-
-	touch_data = touch_pdata->touch_data[0];
-
-	if (sscanf(buf, "%d", &input) < 0)
-		return -EINVAL;
-
-	pr_info("%s,%d\n", __func__, input);
-	if (touch_data->enable_touch_delta)
-		touch_data->enable_touch_delta(!!input);
-
-	touch_data->is_enable_touchdelta = !!input;
-	return count;
-}
-
-static ssize_t thp_cmd_status_show(struct device *dev,
-				   struct device_attribute *attr, char *buf)
-{
-	struct nothing_touch_interface *touch_data = NULL;
-
-	mutex_lock(&nothing_touch_dev.mutex);
-
-	if (!touch_pdata) {
-		mutex_unlock(&nothing_touch_dev.mutex);
-		return -ENOMEM;
+	mutex_lock(&nt_dev.prox_mutex);
+	if (value != nt_pdata.prox_value) {
+		pr_info("%s: value:%d\n", __func__, value);
+		nt_pdata.prox_value = value;
+		nt_pdata.prox_changed = true;
+		nt_notify("prox_sensor");
 	}
-	touch_data = touch_pdata->touch_data[0];
-	memcpy(buf, touch_data->thp_cmd_buf,
-	       touch_data->thp_cmd_size * sizeof(int));
-	mutex_unlock(&nothing_touch_dev.mutex);
-	return touch_data->thp_cmd_size * sizeof(int);
+	mutex_unlock(&nt_dev.prox_mutex);
+	return 0;
 }
+EXPORT_SYMBOL_GPL(update_prox_sensor_value);
 
-static ssize_t thp_cmd_status_store(struct device *dev,
-				    struct device_attribute *attr,
-				    const char *buf, size_t count)
+int update_fod_press_status(int value)
 {
-	struct nothing_touch_interface *touch_data = NULL;
-	unsigned int input[NOTHING_TOUCH_MAX_BUF];
-	const char *p = buf;
-	bool new_data = false;
-	int para_cnt = 0;
-	int i = 0;
+	if (!nt_ready)
+		return -ENODEV;
 
-	if (!touch_pdata)
-		return -ENOMEM;
-
-	touch_data = touch_pdata->touch_data[0];
-
-	memset(input, 0x00, sizeof(int) * NOTHING_TOUCH_MAX_BUF);
-
-	for (p = buf; *p != '\0'; p++) {
-		if (*p >= '0' && *p <= '9') {
-			input[i] = input[i] * 10 + (*p - '0');
-			if (!new_data) {
-				new_data = true;
-				para_cnt++;
-			}
-		} else if (*p == ' ') {
-			if (new_data) {
-				i++;
-				new_data = false;
-			}
-		} else {
-			break;
-		}
+	mutex_lock(&nt_dev.fod_press_status_mutex);
+	if (value != nt_pdata.fod_press_status_value) {
+		pr_info("%s: value:%d\n", __func__, value);
+		nt_pdata.fod_press_status_value = value;
+		nt_notify("fod_press_status");
 	}
+	mutex_unlock(&nt_dev.fod_press_status_mutex);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(update_fod_press_status);
 
-	pr_info("%s size:%d, cmd:%d, %d, %d, %d\n", __func__, para_cnt,
-		input[0], input[1], input[2], input[3]);
-	memcpy(touch_data->thp_cmd_buf, input, sizeof(int) * para_cnt);
-	touch_data->thp_cmd_size = para_cnt;
-	sysfs_notify(&nothing_touch_device->dev->kobj, NULL, "touch_thp_cmd");
+int notify_gesture_single_tap(void)
+{
+	if (!nt_ready)
+		return -ENODEV;
 
-	return count;
+	mutex_lock(&nt_dev.gesture_single_tap_mutex);
+	nt_notify("gesture_single_tap_state");
+	mutex_unlock(&nt_dev.gesture_single_tap_mutex);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(notify_gesture_single_tap);
+
+int notify_gesture_double_tap(void)
+{
+	if (!nt_ready)
+		return -ENODEV;
+
+	mutex_lock(&nt_dev.gesture_double_tap_mutex);
+	nt_notify("gesture_double_tap_state");
+	mutex_unlock(&nt_dev.gesture_double_tap_mutex);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(notify_gesture_double_tap);
+
+int copy_touch_rawdata(char *raw_base, int len)
+{
+	if (!nt_ready || !nt_pdata.raw_data)
+		return -ENODEV;
+	if (!raw_base || len < 0 || len > NT_RAW_SIZE)
+		return -EINVAL;
+
+	memcpy(nt_pdata.raw_buf[nt_pdata.raw_tail], raw_base, len);
+	nt_pdata.raw_len = len;
+
+	spin_lock(&nt_pdata.raw_lock);
+	nt_pdata.raw_tail = (nt_pdata.raw_tail + 1) % NOTHING_TOUCH_RAW_BUF_NUM;
+	spin_unlock(&nt_pdata.raw_lock);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(copy_touch_rawdata);
+
+int update_touch_rawdata(void)
+{
+	if (!nt_ready)
+		return -ENODEV;
+
+	nt_notify("update_rawdata");
+	return 0;
+}
+EXPORT_SYMBOL_GPL(update_touch_rawdata);
+
+int update_clicktouch_raw(void)
+{
+	if (!nt_ready)
+		return -ENODEV;
+
+	nt_notify("clicktouch_raw");
+	return 0;
+}
+EXPORT_SYMBOL_GPL(update_clicktouch_raw);
+
+void last_touch_events_collect(int slot, int state)
+{
+	static int event_state[NOTHING_TOUCH_MAX_TOUCH_ID];
+	struct nothing_last_touch_event *ev = &nt_events;
+	struct nothing_touch_event *info;
+
+	if (slot < 0 || slot >= NOTHING_TOUCH_MAX_TOUCH_ID)
+		return;
+
+	state = !!state;
+	if (event_state[slot] == state)
+		return;
+	event_state[slot] = state;
+
+	info = &ev->touch_event_buf[ev->head];
+	info->state = state ? NT_EVENT_DOWN : NT_EVENT_UP;
+	info->slot = slot;
+	ktime_get_real_ts64(&info->touch_time);
+	ev->head = (ev->head + 1) & (NOTHING_TOUCH_LAST_EVENTS_MAX - 1);
+}
+EXPORT_SYMBOL_GPL(last_touch_events_collect);
+
+static void *nt_event_start(struct seq_file *m, loff_t *p)
+{
+	if (*p >= NOTHING_TOUCH_LAST_EVENTS_MAX)
+		return NULL;
+
+	return nt_events.touch_event_buf +
+	       ((nt_events.head + *p) & (NOTHING_TOUCH_LAST_EVENTS_MAX - 1));
 }
 
-static ssize_t nothing_touch_tx_num_show(struct device *dev,
-					 struct device_attribute *attr,
-					 char *buf)
+static void *nt_event_next(struct seq_file *m, void *v, loff_t *p)
 {
-	struct nothing_touch_pdata *pdata = dev_get_drvdata(dev);
+	++*p;
+	return nt_event_start(m, p);
+}
 
-	if (pdata->touch_data[0]->get_touch_tx_num)
-		return snprintf(buf, PAGE_SIZE, "%d\n",
-				pdata->touch_data[0]->get_touch_tx_num());
-	else
+static void nt_event_stop(struct seq_file *m, void *v)
+{
+}
+
+static int nt_event_show(struct seq_file *m, void *v)
+{
+	struct nothing_touch_event *ev = v;
+	struct rtc_time tm;
+
+	if (ev->state == NT_EVENT_INIT)
 		return 0;
+
+	rtc_time64_to_tm(ev->touch_time.tv_sec, &tm);
+	seq_printf(m, "%d-%02d-%02d %02d:%02d:%02d.%09ld UTC Finger (%2u) %s\n",
+		   tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour,
+		   tm.tm_min, tm.tm_sec, (long)ev->touch_time.tv_nsec, ev->slot,
+		   ev->state == NT_EVENT_DOWN ? "P" : "R");
+	return 0;
 }
 
-static ssize_t nothing_touch_rx_num_show(struct device *dev,
-					 struct device_attribute *attr,
-					 char *buf)
-{
-	struct nothing_touch_pdata *pdata = dev_get_drvdata(dev);
-
-	if (pdata->touch_data[0]->get_touch_rx_num)
-		return snprintf(buf, PAGE_SIZE, "%d\n",
-				pdata->touch_data[0]->get_touch_rx_num());
-	else
-		return 0;
-}
-
-static ssize_t nothing_touch_x_resolution_show(struct device *dev,
-					       struct device_attribute *attr,
-					       char *buf)
-{
-	struct nothing_touch_pdata *pdata = dev_get_drvdata(dev);
-
-	if (pdata->touch_data[0]->get_touch_x_resolution)
-		return snprintf(buf, PAGE_SIZE, "%d\n",
-				pdata->touch_data[0]->get_touch_x_resolution());
-	else
-		return 0;
-}
-
-static ssize_t nothing_touch_y_resolution_show(struct device *dev,
-					       struct device_attribute *attr,
-					       char *buf)
-{
-	struct nothing_touch_pdata *pdata = dev_get_drvdata(dev);
-
-	if (pdata->touch_data[0]->get_touch_y_resolution)
-		return snprintf(buf, PAGE_SIZE, "%d\n",
-				pdata->touch_data[0]->get_touch_y_resolution());
-	else
-		return 0;
-}
-
-static ssize_t thp_downthreshold_show(struct device *dev,
-				      struct device_attribute *attr, char *buf)
-{
-	struct nothing_touch_interface *touch_data = NULL;
-
-	if (!touch_pdata)
-		return -ENOMEM;
-
-	touch_data = touch_pdata->touch_data[0];
-
-	return snprintf(buf, PAGE_SIZE, "%d\n", touch_data->thp_downthreshold);
-}
-
-static ssize_t thp_downthreshold_store(struct device *dev,
-				       struct device_attribute *attr,
-				       const char *buf, size_t count)
-{
-	struct nothing_touch_interface *touch_data = NULL;
-	unsigned int input;
-
-	if (!touch_pdata)
-		return -ENOMEM;
-
-	touch_data = touch_pdata->touch_data[0];
-
-	if (sscanf(buf, "%d", &input) < 0)
-		return -EINVAL;
-
-	pr_info("%s,%d\n", __func__, input);
-	touch_data->thp_downthreshold = input;
-	sysfs_notify(&nothing_touch_dev.dev->kobj, NULL, "touch_thp_downthd");
-
-	return count;
-}
-
-static ssize_t thp_upthreshold_show(struct device *dev,
-				    struct device_attribute *attr, char *buf)
-{
-	struct nothing_touch_interface *touch_data = NULL;
-
-	if (!touch_pdata)
-		return -ENOMEM;
-
-	touch_data = touch_pdata->touch_data[0];
-
-	return snprintf(buf, PAGE_SIZE, "%d\n", touch_data->thp_upthreshold);
-}
-
-static ssize_t thp_upthreshold_store(struct device *dev,
-				     struct device_attribute *attr,
-				     const char *buf, size_t count)
-{
-	struct nothing_touch_interface *touch_data = NULL;
-	unsigned int input;
-
-	if (!touch_pdata)
-		return -ENOMEM;
-
-	touch_data = touch_pdata->touch_data[0];
-
-	if (sscanf(buf, "%d", &input) < 0)
-		return -EINVAL;
-
-	pr_info("%s,%d\n", __func__, input);
-	touch_data->thp_upthreshold = input;
-	sysfs_notify(&nothing_touch_dev.dev->kobj, NULL, "touch_thp_upthd");
-
-	return count;
-}
-
-static ssize_t thp_movethreshold_show(struct device *dev,
-				      struct device_attribute *attr, char *buf)
-{
-	struct nothing_touch_interface *touch_data = NULL;
-
-	if (!touch_pdata)
-		return -ENOMEM;
-
-	touch_data = touch_pdata->touch_data[0];
-
-	return snprintf(buf, PAGE_SIZE, "%d\n", touch_data->thp_movethreshold);
-}
-
-static ssize_t thp_movethreshold_store(struct device *dev,
-				       struct device_attribute *attr,
-				       const char *buf, size_t count)
-{
-	struct nothing_touch_interface *touch_data = NULL;
-	unsigned int input;
-
-	if (!touch_pdata)
-		return -ENOMEM;
-
-	touch_data = touch_pdata->touch_data[0];
-
-	if (sscanf(buf, "%d", &input) < 0)
-		return -EINVAL;
-
-	pr_info("%s,%d\n", __func__, input);
-	touch_data->thp_movethreshold = input;
-	sysfs_notify(&nothing_touch_dev.dev->kobj, NULL, "touch_thp_movethd");
-
-	return count;
-}
-
-static ssize_t thp_islandthreshold_show(struct device *dev,
-					struct device_attribute *attr,
-					char *buf)
-{
-	struct nothing_touch_interface *touch_data = NULL;
-
-	if (!touch_pdata)
-		return -ENOMEM;
-
-	touch_data = touch_pdata->touch_data[0];
-
-	return snprintf(buf, PAGE_SIZE, "%d\n",
-			touch_data->thp_islandthreshold);
-}
-
-static ssize_t thp_islandthreshold_store(struct device *dev,
-					 struct device_attribute *attr,
-					 const char *buf, size_t count)
-{
-	struct nothing_touch_interface *touch_data = NULL;
-	unsigned int input;
-
-	if (!touch_pdata)
-		return -ENOMEM;
-
-	touch_data = touch_pdata->touch_data[0];
-
-	if (sscanf(buf, "%d", &input) < 0)
-		return -EINVAL;
-
-	pr_info("%s,%d\n", __func__, input);
-	touch_data->thp_islandthreshold = input;
-	sysfs_notify(&nothing_touch_dev.dev->kobj, NULL, "touch_thp_islandthd");
-
-	return count;
-}
-
-static ssize_t thp_smooth_show(struct device *dev,
-			       struct device_attribute *attr, char *buf)
-{
-	struct nothing_touch_interface *touch_data = NULL;
-
-	if (!touch_pdata)
-		return -ENOMEM;
-
-	touch_data = touch_pdata->touch_data[0];
-
-	return snprintf(buf, PAGE_SIZE, "%d\n", touch_data->thp_smooth);
-}
-
-static ssize_t thp_smooth_store(struct device *dev,
-				struct device_attribute *attr, const char *buf,
-				size_t count)
-{
-	struct nothing_touch_interface *touch_data = NULL;
-	unsigned int input;
-
-	if (!touch_pdata)
-		return -ENOMEM;
-
-	touch_data = touch_pdata->touch_data[0];
-
-	if (sscanf(buf, "%d", &input) < 0)
-		return -EINVAL;
-
-	pr_info("%s,%d\n", __func__, input);
-	touch_data->thp_smooth = input;
-	sysfs_notify(&nothing_touch_dev.dev->kobj, NULL, "touch_thp_smooth");
-
-	return count;
-}
-
-static ssize_t thp_dump_frame_show(struct device *dev,
-				   struct device_attribute *attr, char *buf)
-{
-	struct nothing_touch_interface *touch_data = NULL;
-
-	if (!touch_pdata)
-		return -ENOMEM;
-
-	touch_data = touch_pdata->touch_data[0];
-
-	return snprintf(buf, PAGE_SIZE, "%d\n", touch_data->thp_dump_raw);
-}
-
-static ssize_t thp_dump_frame_store(struct device *dev,
-				    struct device_attribute *attr,
-				    const char *buf, size_t count)
-{
-	struct nothing_touch_interface *touch_data = NULL;
-	unsigned int input;
-
-	if (!touch_pdata)
-		return -ENOMEM;
-
-	touch_data = touch_pdata->touch_data[0];
-
-	if (sscanf(buf, "%d", &input) < 0)
-		return -EINVAL;
-
-	pr_info("%s,%d\n", __func__, input);
-	touch_data->thp_dump_raw = input;
-	sysfs_notify(&nothing_touch_dev.dev->kobj, NULL, "touch_thp_dump");
-
-	return count;
-}
-
-static ssize_t thp_noisefilter_show(struct device *dev,
-				    struct device_attribute *attr, char *buf)
-{
-	struct nothing_touch_interface *touch_data = NULL;
-
-	if (!touch_pdata)
-		return -ENOMEM;
-
-	touch_data = touch_pdata->touch_data[0];
-
-	return snprintf(buf, PAGE_SIZE, "%d\n", touch_data->thp_noisefilter);
-}
-
-static ssize_t thp_noisefilter_store(struct device *dev,
-				     struct device_attribute *attr,
-				     const char *buf, size_t count)
-{
-	struct nothing_touch_interface *touch_data = NULL;
-	unsigned int input;
-
-	if (!touch_pdata)
-		return -ENOMEM;
-
-	touch_data = touch_pdata->touch_data[0];
-
-	if (sscanf(buf, "%d", &input) < 0)
-		return -EINVAL;
-
-	pr_info("%s,%d\n", __func__, input);
-	touch_data->thp_noisefilter = input;
-	sysfs_notify(&nothing_touch_dev.dev->kobj, NULL,
-		     "touch_thp_noisefilter");
-
-	return count;
-}
+static const struct seq_operations nt_events_seq_ops = {
+	.start	= nt_event_start,
+	.next	= nt_event_next,
+	.stop	= nt_event_stop,
+	.show	= nt_event_show,
+};
+
+#define NT_TD()	(nt_pdata.touch_data[0])
+
+#define NT_THP_ATTR(_node, _field)					\
+static ssize_t _node##_show(struct device *dev,				\
+			    struct device_attribute *attr, char *buf)	\
+{									\
+	return scnprintf(buf, PAGE_SIZE, "%d\n", NT_TD()->_field);	\
+}									\
+static ssize_t _node##_store(struct device *dev,			\
+			     struct device_attribute *attr,		\
+			     const char *buf, size_t count)		\
+{									\
+	int val;							\
+									\
+	if (kstrtoint(buf, 0, &val))					\
+		return -EINVAL;						\
+	pr_debug("%s: %d\n", __func__, val);				\
+	NT_TD()->_field = val;						\
+	nt_notify(#_node);						\
+	return count;							\
+}									\
+static DEVICE_ATTR(_node, 0664, _node##_show, _node##_store)
+
+NT_THP_ATTR(touch_thp_downthd, thp_downthreshold);
+NT_THP_ATTR(touch_thp_upthd, thp_upthreshold);
+NT_THP_ATTR(touch_thp_movethd, thp_movethreshold);
+NT_THP_ATTR(touch_thp_islandthd, thp_islandthreshold);
+NT_THP_ATTR(touch_thp_smooth, thp_smooth);
+NT_THP_ATTR(touch_thp_noisefilter, thp_noisefilter);
+NT_THP_ATTR(touch_thp_dump, thp_dump_raw);
+
+#define NT_CHAR_RO_ATTR(_node, _cb)					\
+static ssize_t _node##_show(struct device *dev,				\
+			    struct device_attribute *attr, char *buf)	\
+{									\
+	if (!NT_TD()->_cb)						\
+		return 0;						\
+	return scnprintf(buf, PAGE_SIZE, "%c", NT_TD()->_cb());		\
+}									\
+static DEVICE_ATTR_RO(_node)
+
+NT_CHAR_RO_ATTR(panel_vendor, panel_vendor_read);
+NT_CHAR_RO_ATTR(panel_color, panel_color_read);
+NT_CHAR_RO_ATTR(panel_display, panel_display_read);
+NT_CHAR_RO_ATTR(touch_vendor, touch_vendor_read);
+
+#define NT_INT_RO_ATTR(_node, _cb)					\
+static ssize_t _node##_show(struct device *dev,				\
+			    struct device_attribute *attr, char *buf)	\
+{									\
+	if (!NT_TD()->_cb)						\
+		return 0;						\
+	return scnprintf(buf, PAGE_SIZE, "%d\n", NT_TD()->_cb());	\
+}									\
+static DEVICE_ATTR_RO(_node)
+
+NT_INT_RO_ATTR(touch_thp_tx_num, get_touch_tx_num);
+NT_INT_RO_ATTR(touch_thp_rx_num, get_touch_rx_num);
+NT_INT_RO_ATTR(touch_thp_x_resolution, get_touch_x_resolution);
+NT_INT_RO_ATTR(touch_thp_y_resolution, get_touch_y_resolution);
+
+#define NT_MODE_ATTR(_node, _mode)					\
+static ssize_t _node##_show(struct device *dev,				\
+			    struct device_attribute *attr, char *buf)	\
+{									\
+	if (!NT_TD()->getModeValue)					\
+		return -ENODEV;						\
+	return scnprintf(buf, PAGE_SIZE, "%d\n",			\
+			 NT_TD()->getModeValue(_mode, GET_CUR_VALUE));	\
+}									\
+static ssize_t _node##_store(struct device *dev,			\
+			     struct device_attribute *attr,		\
+			     const char *buf, size_t count)		\
+{									\
+	unsigned int val;						\
+									\
+	if (!NT_TD()->setModeValue)					\
+		return -ENODEV;						\
+	if (kstrtouint(buf, 0, &val) || val > 1)			\
+		return -EINVAL;						\
+	NT_TD()->setModeValue(_mode, val);				\
+	return count;							\
+}									\
+static DEVICE_ATTR_RW(_node)
+
+NT_MODE_ATTR(gesture_single_tap_enabled, Touch_Singletap_Gesture);
+NT_MODE_ATTR(gesture_double_tap_enabled, Touch_Doubletap_Mode);
+NT_MODE_ATTR(fod_longpress_gesture_enabled, Touch_Fod_Longpress_Gesture);
 
 static ssize_t palm_sensor_show(struct device *dev,
 				struct device_attribute *attr, char *buf)
 {
-	struct nothing_touch_pdata *pdata = dev_get_drvdata(dev);
-
-	pdata->palm_changed = false;
-
-	return snprintf(buf, PAGE_SIZE, "%d\n", pdata->palm_value);
+	nt_pdata.palm_changed = false;
+	return scnprintf(buf, PAGE_SIZE, "%d\n", nt_pdata.palm_value);
 }
 
 static ssize_t palm_sensor_store(struct device *dev,
-				 struct device_attribute *attr, const char *buf,
-				 size_t count)
+				 struct device_attribute *attr,
+				 const char *buf, size_t count)
 {
-	unsigned int input;
-	struct nothing_touch_pdata *pdata = dev_get_drvdata(dev);
+	int val;
 
-	if (sscanf(buf, "%d", &input) < 0)
+	if (kstrtoint(buf, 0, &val))
 		return -EINVAL;
+	if (!NT_TD()->palm_sensor_write)
+		return -ENODEV;
 
-	if (pdata->touch_data[0]->palm_sensor_write)
-		pdata->touch_data[0]->palm_sensor_write(!!input);
-	else
-		pr_err("%s has not implement\n", __func__);
-
-	pr_info("%s value:%d\n", __func__, !!input);
-
+	NT_TD()->palm_sensor_write(!!val);
 	return count;
 }
+static DEVICE_ATTR(palm_sensor, 0664, palm_sensor_show, palm_sensor_store);
 
 static ssize_t prox_sensor_show(struct device *dev,
 				struct device_attribute *attr, char *buf)
 {
-	struct nothing_touch_pdata *pdata = dev_get_drvdata(dev);
-
-	pdata->prox_changed = false;
-
-	return snprintf(buf, PAGE_SIZE, "%d\n", pdata->prox_value);
+	nt_pdata.prox_changed = false;
+	return scnprintf(buf, PAGE_SIZE, "%d\n", nt_pdata.prox_value);
 }
 
 static ssize_t prox_sensor_store(struct device *dev,
-				 struct device_attribute *attr, const char *buf,
-				 size_t count)
+				 struct device_attribute *attr,
+				 const char *buf, size_t count)
 {
-	unsigned int input;
-	struct nothing_touch_pdata *pdata = dev_get_drvdata(dev);
+	int val;
 
-	if (sscanf(buf, "%d", &input) < 0)
+	if (kstrtoint(buf, 0, &val))
 		return -EINVAL;
+	if (!NT_TD()->prox_sensor_write)
+		return -ENODEV;
 
-	if (pdata->touch_data[0]->prox_sensor_write)
-		pdata->touch_data[0]->prox_sensor_write(!!input);
-	else
-		pr_err("%s has not implement\n", __func__);
-
-	pr_info("%s value:%d\n", __func__, !!input);
-
+	NT_TD()->prox_sensor_write(!!val);
 	return count;
 }
+static DEVICE_ATTR(prox_sensor, 0664, prox_sensor_show, prox_sensor_store);
 
-static ssize_t panel_vendor_show(struct device *dev,
-				 struct device_attribute *attr, char *buf)
+static ssize_t enable_touch_raw_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
 {
-	struct nothing_touch_pdata *pdata = dev_get_drvdata(dev);
-
-	if (pdata->touch_data[0]->panel_vendor_read)
-		return snprintf(buf, PAGE_SIZE, "%c",
-				pdata->touch_data[0]->panel_vendor_read());
-	else
-		return 0;
+	return scnprintf(buf, PAGE_SIZE, "%d\n", NT_TD()->is_enable_touchraw);
 }
 
-static ssize_t panel_color_show(struct device *dev,
-				struct device_attribute *attr, char *buf)
+static ssize_t enable_touch_raw_store(struct device *dev,
+				      struct device_attribute *attr,
+				      const char *buf, size_t count)
 {
-	struct nothing_touch_pdata *pdata = dev_get_drvdata(dev);
+	int val, ret;
 
-	if (pdata->touch_data[0]->panel_color_read)
-		return snprintf(buf, PAGE_SIZE, "%c",
-				pdata->touch_data[0]->panel_color_read());
-	else
-		return 0;
+	if (kstrtoint(buf, 0, &val))
+		return -EINVAL;
+
+	if (val) {
+		mutex_lock(&nt_dev.mutex);
+		ret = nt_raw_alloc();
+		mutex_unlock(&nt_dev.mutex);
+		if (ret)
+			return ret;
+	}
+
+	if (NT_TD()->enable_touch_raw)
+		NT_TD()->enable_touch_raw(!!val);
+
+	NT_TD()->is_enable_touchraw = !!val;
+	nt_pdata.raw_tail = 0;
+	nt_pdata.raw_head = 0;
+	return count;
+}
+static DEVICE_ATTR(enable_touch_raw, 0664, enable_touch_raw_show,
+		   enable_touch_raw_store);
+
+static ssize_t enable_touch_delta_show(struct device *dev,
+				       struct device_attribute *attr,
+				       char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n", NT_TD()->is_enable_touchdelta);
 }
 
-static ssize_t panel_display_show(struct device *dev,
-				  struct device_attribute *attr, char *buf)
+static ssize_t enable_touch_delta_store(struct device *dev,
+					struct device_attribute *attr,
+					const char *buf, size_t count)
 {
-	struct nothing_touch_pdata *pdata = dev_get_drvdata(dev);
+	int val;
 
-	if (pdata->touch_data[0]->panel_display_read)
-		return snprintf(buf, PAGE_SIZE, "%c",
-				pdata->touch_data[0]->panel_display_read());
-	else
-		return 0;
+	if (kstrtoint(buf, 0, &val))
+		return -EINVAL;
+
+	if (NT_TD()->enable_touch_delta)
+		NT_TD()->enable_touch_delta(!!val);
+
+	NT_TD()->is_enable_touchdelta = !!val;
+	return count;
+}
+static DEVICE_ATTR(enable_touch_delta, 0664, enable_touch_delta_show,
+		   enable_touch_delta_store);
+
+static ssize_t clicktouch_raw_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "1\n");
 }
 
-static ssize_t touch_vendor_show(struct device *dev,
-				 struct device_attribute *attr, char *buf)
+static ssize_t clicktouch_raw_store(struct device *dev,
+				    struct device_attribute *attr,
+				    const char *buf, size_t count)
 {
-	struct nothing_touch_pdata *pdata = dev_get_drvdata(dev);
+	int val;
 
-	if (pdata->touch_data[0]->touch_vendor_read)
-		return snprintf(buf, PAGE_SIZE, "%c",
-				pdata->touch_data[0]->touch_vendor_read());
-	else
-		return 0;
+	if (kstrtoint(buf, 0, &val))
+		return -EINVAL;
+
+	if (NT_TD()->enable_clicktouch_raw)
+		NT_TD()->enable_clicktouch_raw(val);
+	return count;
 }
+static DEVICE_ATTR(clicktouch_raw, 0664, clicktouch_raw_show,
+		   clicktouch_raw_store);
 
 static ssize_t update_rawdata_show(struct device *dev,
 				   struct device_attribute *attr, char *buf)
 {
-	return snprintf(buf, PAGE_SIZE, "%s\n", "1");
+	struct nothing_touch_pdata *p = &nt_pdata;
+	int remaining;
+
+	if (!p->raw_data || p->raw_head == p->raw_tail)
+		return scnprintf(buf, PAGE_SIZE, "0\n");
+
+	if (p->raw_head < p->raw_tail)
+		remaining = p->raw_tail - p->raw_head;
+	else
+		remaining = NOTHING_TOUCH_RAW_BUF_NUM - p->raw_head + p->raw_tail;
+
+	memcpy(p->raw_data, p->raw_buf[p->raw_head], p->raw_len);
+
+	spin_lock(&p->raw_lock);
+	p->raw_head = (p->raw_head + 1) % NOTHING_TOUCH_RAW_BUF_NUM;
+	spin_unlock(&p->raw_lock);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", remaining);
 }
 
-static DEVICE_ATTR(enable_touch_raw, (S_IRUGO | S_IWUSR | S_IWGRP), enable_touchraw_show, enable_touchraw_store);
-static DEVICE_ATTR(enable_touch_delta, (S_IRUGO | S_IWUSR | S_IWGRP), enable_touchdelta_show, enable_touchdelta_store);
-static DEVICE_ATTR(touch_thp_cmd, (S_IRUGO | S_IWUSR | S_IWGRP), thp_cmd_status_show, thp_cmd_status_store);
-static DEVICE_ATTR(touch_thp_tx_num, (S_IRUGO), nothing_touch_tx_num_show, NULL);
-static DEVICE_ATTR(touch_thp_rx_num, (S_IRUGO), nothing_touch_rx_num_show, NULL);
-static DEVICE_ATTR(touch_thp_x_resolution, (S_IRUGO), nothing_touch_x_resolution_show, NULL);
-static DEVICE_ATTR(touch_thp_y_resolution, (S_IRUGO), nothing_touch_y_resolution_show, NULL);
-static DEVICE_ATTR(touch_thp_downthd, (S_IRUGO | S_IWUSR | S_IWGRP), thp_downthreshold_show, thp_downthreshold_store);
-static DEVICE_ATTR(touch_thp_upthd, (S_IRUGO | S_IWUSR | S_IWGRP), thp_upthreshold_show, thp_upthreshold_store);
-static DEVICE_ATTR(touch_thp_movethd, (S_IRUGO | S_IWUSR | S_IWGRP), thp_movethreshold_show, thp_movethreshold_store);
-static DEVICE_ATTR(touch_thp_islandthd, (S_IRUGO | S_IWUSR | S_IWGRP), thp_islandthreshold_show, thp_islandthreshold_store);
-static DEVICE_ATTR(touch_thp_smooth, (S_IRUGO | S_IWUSR | S_IWGRP), thp_smooth_show, thp_smooth_store);
-static DEVICE_ATTR(touch_thp_dump, (S_IRUGO | S_IWUSR | S_IWGRP), thp_dump_frame_show, thp_dump_frame_store);
-static DEVICE_ATTR(touch_thp_noisefilter, (S_IRUGO | S_IWUSR | S_IWGRP), thp_noisefilter_show, thp_noisefilter_store);
-static DEVICE_ATTR(palm_sensor, (S_IRUGO | S_IWUSR | S_IWGRP), palm_sensor_show, palm_sensor_store);
-static DEVICE_ATTR(prox_sensor, (S_IRUGO | S_IWUSR | S_IWGRP), prox_sensor_show, prox_sensor_store);
-static DEVICE_ATTR(panel_vendor, (S_IRUGO), panel_vendor_show, NULL);
-static DEVICE_ATTR(panel_color, (S_IRUGO), panel_color_show, NULL);
-static DEVICE_ATTR(panel_display, (S_IRUGO), panel_display_show, NULL);
-static DEVICE_ATTR(touch_vendor, (S_IRUGO), touch_vendor_show, NULL);
-static DEVICE_ATTR(update_rawdata, (S_IRUGO | S_IWUSR | S_IWGRP), update_rawdata_show, NULL);
+static ssize_t update_rawdata_store(struct device *dev,
+				    struct device_attribute *attr,
+				    const char *buf, size_t count)
+{
+	if (!nt_pdata.raw_data)
+		return -ENOMEM;
 
-static struct attribute *touch_attr_group[] = {
+	if (nt_pdata.raw_head != nt_pdata.raw_tail)
+		nt_notify("update_rawdata");
+	return count;
+}
+static DEVICE_ATTR(update_rawdata, 0664, update_rawdata_show,
+		   update_rawdata_store);
+
+static ssize_t touch_thp_cmd_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	struct nothing_touch_interface *td = NT_TD();
+	int size;
+
+	mutex_lock(&nt_dev.mutex);
+	size = clamp(td->thp_cmd_size, 0, NT_BUF);
+	memcpy(buf, td->thp_cmd_buf, size * sizeof(int));
+	mutex_unlock(&nt_dev.mutex);
+	return size * sizeof(int);
+}
+
+static ssize_t touch_thp_cmd_store(struct device *dev,
+				   struct device_attribute *attr,
+				   const char *buf, size_t count)
+{
+	struct nothing_touch_interface *td = NT_TD();
+	unsigned int input[NT_BUF] = { 0 };
+	bool in_num = false;
+	int cnt = 0;
+	const char *p;
+
+	for (p = buf; *p; p++) {
+		if (*p >= '0' && *p <= '9') {
+			if (!in_num) {
+				if (cnt >= NT_BUF)
+					break;
+				in_num = true;
+				cnt++;
+			}
+			input[cnt - 1] = input[cnt - 1] * 10 + (*p - '0');
+		} else if (*p == ' ') {
+			in_num = false;
+		} else {
+			break;
+		}
+	}
+	if (!cnt)
+		return -EINVAL;
+
+	mutex_lock(&nt_dev.mutex);
+	memcpy(td->thp_cmd_buf, input, sizeof(int) * cnt);
+	nt_notify_cmd(td, cnt);
+	mutex_unlock(&nt_dev.mutex);
+	return count;
+}
+static DEVICE_ATTR(touch_thp_cmd, 0664, touch_thp_cmd_show,
+		   touch_thp_cmd_store);
+
+static ssize_t suspend_state_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n", nt_pdata.suspend_state);
+}
+static DEVICE_ATTR_RO(suspend_state);
+
+static ssize_t fod_press_status_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n",
+			 nt_pdata.fod_press_status_value);
+}
+static DEVICE_ATTR_RO(fod_press_status);
+
+static ssize_t gesture_single_tap_state_show(struct device *dev,
+					     struct device_attribute *attr,
+					     char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "1\n");
+}
+static DEVICE_ATTR_RO(gesture_single_tap_state);
+
+static ssize_t gesture_double_tap_state_show(struct device *dev,
+					     struct device_attribute *attr,
+					     char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "1\n");
+}
+static DEVICE_ATTR_RO(gesture_double_tap_state);
+
+static ssize_t resolution_factor_show(struct device *dev,
+				      struct device_attribute *attr, char *buf)
+{
+	int factor = 1;
+
+	if (NT_TD()->get_touch_super_resolution_factor)
+		factor = NT_TD()->get_touch_super_resolution_factor();
+	return scnprintf(buf, PAGE_SIZE, "%d", factor);
+}
+static DEVICE_ATTR_RO(resolution_factor);
+
+static struct attribute *nt_attrs[] = {
 	&dev_attr_enable_touch_raw.attr,
 	&dev_attr_enable_touch_delta.attr,
 	&dev_attr_touch_thp_cmd.attr,
+	&dev_attr_clicktouch_raw.attr,
 	&dev_attr_touch_thp_tx_num.attr,
 	&dev_attr_touch_thp_rx_num.attr,
 	&dev_attr_touch_thp_x_resolution.attr,
@@ -916,324 +886,95 @@ static struct attribute *touch_attr_group[] = {
 	&dev_attr_panel_display.attr,
 	&dev_attr_touch_vendor.attr,
 	&dev_attr_update_rawdata.attr,
+	&dev_attr_suspend_state.attr,
+	&dev_attr_fod_press_status.attr,
+	&dev_attr_fod_longpress_gesture_enabled.attr,
+	&dev_attr_gesture_single_tap_enabled.attr,
+	&dev_attr_gesture_single_tap_state.attr,
+	&dev_attr_gesture_double_tap_enabled.attr,
+	&dev_attr_gesture_double_tap_state.attr,
+	&dev_attr_resolution_factor.attr,
 	NULL,
 };
-
-static void *event_start(struct seq_file *m, loff_t *p)
-{
-	int pos = 0;
-	struct nothing_last_touch_event *event;
-
-	if (!touch_pdata || !touch_pdata->last_touch_events)
-		return NULL;
-
-	event = touch_pdata->last_touch_events;
-	if (*p >= NOTHING_LAST_TOUCH_EVENTS_MAX)
-		return NULL;
-
-	pos = (event->head + *p) & (NOTHING_LAST_TOUCH_EVENTS_MAX - 1);
-
-	return event->touch_event_buf + pos;
-}
-
-static void *event_next(struct seq_file *m, void *v, loff_t *p)
-{
-	int pos = 0;
-	struct nothing_last_touch_event *event;
-
-	if (!touch_pdata || !touch_pdata->last_touch_events)
-		return NULL;
-
-	event = touch_pdata->last_touch_events;
-	if (++*p >= NOTHING_LAST_TOUCH_EVENTS_MAX)
-		return NULL;
-
-	pos = (event->head + *p) & (NOTHING_LAST_TOUCH_EVENTS_MAX - 1);
-
-	return event->touch_event_buf + pos;
-}
-
-static int32_t event_show(struct seq_file *m, void *v)
-{
-	struct nothing_touch_event *event_info;
-	struct rtc_time tm;
-	event_info = (struct nothing_touch_event *)v;
-
-	if (event_info->state == EVENT_INIT)
-		return 0;
-
-	rtc_time64_to_tm(event_info->touch_time.tv_sec, &tm);
-	seq_printf(m, "%d-%02d-%02d %02d:%02d:%02d.%09lu UTC Finger (%2d) %s\n",
-		   tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour,
-		   tm.tm_min, tm.tm_sec, event_info->touch_time.tv_nsec,
-		   event_info->slot,
-		   event_info->state == EVENT_DOWN ? "P" : "R");
-
-	return 0;
-}
-
-static void event_stop(struct seq_file *m, void *v)
-{
-	return;
-}
-
-const struct seq_operations last_touch_events_seq_ops = {
-	.start = event_start,
-	.next = event_next,
-	.stop = event_stop,
-	.show = event_show,
-};
-
-static int32_t last_touch_events_open(struct inode *inode, struct file *file)
-{
-	return seq_open(file, &last_touch_events_seq_ops);
-}
-
-struct proc_ops last_touch_events_ops = {
-	.proc_open = last_touch_events_open,
-	.proc_read = seq_read,
-	.proc_lseek = seq_lseek,
-	.proc_release = seq_release,
-};
-
-static int nothing_touch_probe(struct platform_device *pdev)
-{
-	int ret = 0;
-	int i = 0;
-	struct device *dev = &pdev->dev;
-	struct nothing_touch_pdata *pdata;
-
-	pr_info("%s enter\n", __func__);
-
-	pdata = devm_kzalloc(dev, sizeof(struct nothing_touch_pdata),
-			     GFP_KERNEL);
-	if (!pdata)
-		return -ENOMEM;
-
-	pdata->raw_data = (unsigned int *)kzalloc(RAW_SIZE, GFP_KERNEL);
-	if (!pdata->raw_data) {
-		ret = -ENOMEM;
-		pr_err("%s alloc mem for raw data\n", __func__);
-		goto parse_dt_err;
-	}
-
-	for (i = 0; i < NOTHING_TOUCH_RAW_BUF_NUM; i++) {
-		pdata->raw_buf[i] =
-			(unsigned int *)kzalloc(RAW_SIZE, GFP_KERNEL);
-		if (!pdata->raw_buf[i]) {
-			ret = -ENOMEM;
-			pr_err("%s alloc mem for raw buf data\n", __func__);
-			goto parse_dt_err;
-		}
-	}
-
-	pdata->raw_head = 0;
-	pdata->raw_tail = 0;
-	pdata->phy_base = virt_to_phys(pdata->raw_data);
-
-	pr_info("%s: kernel base:%lld, phy base:%lld\n", __func__,
-		(unsigned long)pdata->raw_data, (unsigned long)pdata->phy_base);
-
-	spin_lock_init(&pdata->raw_lock);
-
-	ret = misc_register(&nothing_touch_dev.misc_dev);
-	if (ret) {
-		pr_err("%s create misc device err:%d\n", __func__, ret);
-		goto parse_dt_err;
-	}
-
-	nothing_touch_device = &nothing_touch_dev;
-	if (!nothing_touch_dev.class)
-		nothing_touch_dev.class = class_create(THIS_MODULE, "touch");
-
-	if (!nothing_touch_dev.class) {
-		pr_err("%s create device class err\n", __func__);
-		goto class_create_err;
-	}
-
-	nothing_touch_dev.dev = device_create(nothing_touch_dev.class, NULL, 'T',
-					      NULL, "touch_dev");
-	if (!nothing_touch_dev.dev) {
-		pr_err("%s create device dev err\n", __func__);
-		goto device_create_err;
-	}
-
-	pdata->touch_data[0] = (struct nothing_touch_interface *)kzalloc(
-		sizeof(struct nothing_touch_interface), GFP_KERNEL);
-	if (pdata->touch_data[0] == NULL) {
-		ret = -ENOMEM;
-		pr_err("%s alloc mem for touch_data\n", __func__);
-		goto data_mem_err;
-	}
-
-	pdata->touch_data[1] = (struct nothing_touch_interface *)kzalloc(
-		sizeof(struct nothing_touch_interface), GFP_KERNEL);
-	if (pdata->touch_data[1] == NULL) {
-		ret = -ENOMEM;
-		pr_err("%s alloc mem for touch_data\n", __func__);
-		goto sys_group_err;
-	}
-
-	pdata->last_touch_events = (struct nothing_last_touch_event *)kzalloc(
-		sizeof(struct nothing_last_touch_event), GFP_KERNEL);
-	if (pdata->last_touch_events == NULL) {
-		ret = -ENOMEM;
-		pr_err("%s: alloc mem for last touch evnets\n", __func__);
-		goto sys_group_err;
-	}
-
-	pdata->device = &nothing_touch_dev;
-	dev_set_drvdata(nothing_touch_dev.dev, pdata);
-	touch_pdata = pdata;
-
-	nothing_touch_dev.attrs.attrs = touch_attr_group;
-	ret = sysfs_create_group(&nothing_touch_dev.dev->kobj,
-				 &nothing_touch_dev.attrs);
-	if (ret) {
-		pr_err("%s ERROR: Cannot create sysfs structure!:%d\n",
-		       __func__, ret);
-		ret = -ENODEV;
-		goto sys_group_err;
-	}
-	pdata->last_touch_events_proc = proc_create(
-		"last_touch_events", 0644, NULL, &last_touch_events_ops);
-
-	pr_info("%s probe successful\n", __func__);
-
-	return ret;
-
-sys_group_err:
-	if (pdata->touch_data[0]) {
-		kfree(pdata->touch_data[0]);
-		pdata->touch_data[0] = NULL;
-	}
-	if (pdata->touch_data[1]) {
-		kfree(pdata->touch_data[1]);
-		pdata->touch_data[1] = NULL;
-	}
-	if (pdata->last_touch_events) {
-		kfree(pdata->last_touch_events);
-		pdata->last_touch_events = NULL;
-	}
-data_mem_err:
-	device_destroy(nothing_touch_dev.class, 'T');
-device_create_err:
-	class_destroy(nothing_touch_dev.class);
-	nothing_touch_dev.class = NULL;
-class_create_err:
-	misc_deregister(&nothing_touch_dev.misc_dev);
-parse_dt_err:
-	if (pdata->raw_data) {
-		kfree(pdata->raw_data);
-		pdata->raw_data = NULL;
-	}
-
-	for (i = 0; i < NOTHING_TOUCH_RAW_BUF_NUM; i++) {
-		if (pdata->raw_buf[i]) {
-			kfree(pdata->raw_buf[i]);
-			pdata->raw_buf[i] = NULL;
-		}
-	}
-
-	pr_err("%s fail!\n", __func__);
-
-	return ret;
-}
-
-static int nothing_touch_remove(struct platform_device *pdev)
-{
-	int i;
-
-	sysfs_remove_group(&nothing_touch_dev.dev->kobj,
-			   &nothing_touch_dev.attrs);
-	device_destroy(nothing_touch_dev.class, 'T');
-	class_destroy(nothing_touch_dev.class);
-	nothing_touch_dev.class = NULL;
-	misc_deregister(&nothing_touch_dev.misc_dev);
-
-	if (touch_pdata->raw_data) {
-		kfree(touch_pdata->raw_data);
-		touch_pdata->raw_data = NULL;
-	}
-
-	for (i = 0; i < NOTHING_TOUCH_RAW_BUF_NUM; i++) {
-		if (touch_pdata->raw_buf[i]) {
-			kfree(touch_pdata->raw_buf[i]);
-			touch_pdata->raw_buf[i] = NULL;
-		}
-	}
-
-	if (touch_pdata->last_touch_events) {
-		kfree(touch_pdata->last_touch_events);
-		touch_pdata->last_touch_events = NULL;
-	}
-
-	if (touch_pdata->last_touch_events_proc != NULL) {
-		remove_proc_entry("last_touch_events", NULL);
-		touch_pdata->last_touch_events_proc = NULL;
-	}
-
-	if (touch_pdata->touch_data[0]) {
-		kfree(touch_pdata->touch_data[0]);
-		touch_pdata->touch_data[0] = NULL;
-	}
-
-	if (touch_pdata->touch_data[1]) {
-		kfree(touch_pdata->touch_data[1]);
-		touch_pdata->touch_data[1] = NULL;
-	}
-
-	return 0;
-}
-
-static const struct of_device_id nothing_touch_of_match[] = {
-	{ .compatible = "nothing-touch", },
-	{},
-};
-
-static struct platform_driver nothing_touch_device_driver = {
-	.probe  = nothing_touch_probe,
-	.remove = nothing_touch_remove,
-	.driver = {
-		.name = "nothing-touch",
-		.of_match_table = of_match_ptr(nothing_touch_of_match),
-	}
-};
-
-static struct platform_device *nothing_touch_pdev;
 
 static int __init nothing_touch_init(void)
 {
 	int ret;
 
-	ret = platform_driver_register(&nothing_touch_device_driver);
+	nt_dev.class = nt_class_create(NT_CLASS_NAME);
+	if (IS_ERR(nt_dev.class)) {
+		ret = PTR_ERR(nt_dev.class);
+		nt_dev.class = NULL;
+		pr_err("%s: class create failed: %d\n", __func__, ret);
+		return ret;
+	}
+
+	nt_dev.dev = device_create(nt_dev.class, NULL, 0, NULL, NT_DEVICE_NAME);
+	if (IS_ERR(nt_dev.dev)) {
+		ret = PTR_ERR(nt_dev.dev);
+		nt_dev.dev = NULL;
+		pr_err("%s: device create failed: %d\n", __func__, ret);
+		goto err_class;
+	}
+	dev_set_drvdata(nt_dev.dev, &nt_pdata);
+
+	nt_dev.attrs.attrs = nt_attrs;
+	ret = sysfs_create_group(&nt_dev.dev->kobj, &nt_dev.attrs);
 	if (ret) {
-		pr_err("%s: failed to register platform driver: %d\n",
-		       __func__, ret);
-		return ret;
+		pr_err("%s: sysfs group failed: %d\n", __func__, ret);
+		goto err_device;
 	}
 
-	nothing_touch_pdev = platform_device_register_simple(
-		"nothing-touch", -1, NULL, 0);
-	if (IS_ERR(nothing_touch_pdev)) {
-		ret = PTR_ERR(nothing_touch_pdev);
-		pr_err("%s: failed to register platform device: %d\n",
-		       __func__, ret);
-		platform_driver_unregister(&nothing_touch_device_driver);
-		return ret;
+	nt_pdata.last_touch_events_proc =
+		proc_create_seq(NT_PROC_NAME, 0444, NULL, &nt_events_seq_ops);
+
+	nt_dev.misc_dev.fops = &nt_fops;
+	ret = misc_register(&nt_dev.misc_dev);
+	if (ret) {
+		pr_err("%s: misc register failed: %d\n", __func__, ret);
+		goto err_proc;
 	}
 
+	nt_ready = true;
+	pr_info("%s: ready\n", __func__);
 	return 0;
+
+err_proc:
+	if (nt_pdata.last_touch_events_proc)
+		remove_proc_entry(NT_PROC_NAME, NULL);
+	nt_pdata.last_touch_events_proc = NULL;
+	sysfs_remove_group(&nt_dev.dev->kobj, &nt_dev.attrs);
+err_device:
+	device_unregister(nt_dev.dev);
+	nt_dev.dev = NULL;
+err_class:
+	class_destroy(nt_dev.class);
+	nt_dev.class = NULL;
+	return ret;
 }
 
 static void __exit nothing_touch_exit(void)
 {
-	platform_device_unregister(nothing_touch_pdev);
-	platform_driver_unregister(&nothing_touch_device_driver);
+	nt_ready = false;
+
+	misc_deregister(&nt_dev.misc_dev);
+	if (nt_pdata.last_touch_events_proc) {
+		remove_proc_entry(NT_PROC_NAME, NULL);
+		nt_pdata.last_touch_events_proc = NULL;
+	}
+	sysfs_remove_group(&nt_dev.dev->kobj, &nt_dev.attrs);
+	device_unregister(nt_dev.dev);
+	nt_dev.dev = NULL;
+	class_destroy(nt_dev.class);
+	nt_dev.class = NULL;
+
+	mutex_lock(&nt_dev.mutex);
+	nt_raw_free();
+	mutex_unlock(&nt_dev.mutex);
 }
 
 module_init(nothing_touch_init);
 module_exit(nothing_touch_exit);
 
+MODULE_DESCRIPTION("Nothing touch feature layer (Goodix / FocalTech)");
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("Nothing touch abstraction for Goodix Linux touchscreen");
