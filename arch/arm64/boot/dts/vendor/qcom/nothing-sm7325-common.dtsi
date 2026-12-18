@@ -25,6 +25,11 @@
 		};
 	};
 
+	nothing_touch {
+		compatible = "nothing,ntouch";
+		status = "ok";
+	};
+
 	pmic-pon-log {
 		compatible = "qcom,pmic-pon-log";
 		nvmem = <&pmk8350_sdam_5>;

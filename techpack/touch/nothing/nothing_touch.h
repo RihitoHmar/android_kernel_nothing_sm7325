@@ -21,19 +21,12 @@
 #include <linux/slab.h>
 #include <linux/export.h>
 #include <linux/mutex.h>
-
-/*
- * Nothing Touch (NT) userspace interface.
- * Values/ABI intentionally mirror the xiaomi_touch layout so existing
- * userspace tooling only needs the renamed node/ioctls.
- */
+#include <linux/notifier.h>
 
 #define NT_VALUE_TYPE_SIZE	6
 #define NT_MAX_BUF_SIZE		256
 #define NT_MAX_TOUCH_ID		2
 
-/* ioctl commands, ABI-compatible numbering with xiaomi_touch MODE_CMD.
- * The same numbers double as the second index of touch_mode[][]. */
 enum NT_CMD {
 	NT_SET_CUR_VALUE = 0,
 	NT_GET_CUR_VALUE,
@@ -63,7 +56,6 @@ enum NT_CMD {
 #define NT_TOUCH_IOC_SET_LONG_VALUE \
 	_IOW(NT_TOUCH_IOC_MAGIC, NT_SET_LONG_VALUE, int[NT_MAX_BUF_SIZE])
 
-/* keep ABI in sync with xiaomi_touch MODE_TYPE numbering */
 enum NT_MODE_TYPE {
 	NT_Game_Mode = 0,
 	NT_Active_Mode = 1,
@@ -120,6 +112,8 @@ struct nothing_touch_pdata {
 	bool palm_changed;
 	int prox_value;
 	bool prox_changed;
+	bool set_update;
+	bool bump_sample_rate;
 };
 
 struct nothing_touch *nothing_touch_dev_get(int minor);
@@ -132,5 +126,13 @@ extern int update_prox_sensor_value(int value);
 
 extern int nothing_touch_register_interface(int touch_id,
 						struct nothing_touch_interface *data);
+
+/* must be called by the touch driver before it goes away */
+extern void nothing_touch_unregister_interface(int touch_id);
+
+extern int nothing_touch_register_notifier(struct notifier_block *nb);
+extern int nothing_touch_unregister_notifier(struct notifier_block *nb);
+extern int nothing_touch_set_game_mode(int touch_id, bool enable);
+extern int nothing_touch_get_game_mode(int touch_id);
 
 #endif /* __NOTHING_TOUCH_H */

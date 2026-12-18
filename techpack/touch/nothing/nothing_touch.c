@@ -4,6 +4,33 @@
 
 static struct nothing_touch_pdata *touch_pdata;
 static struct platform_device *nt_pdev;
+static BLOCKING_NOTIFIER_HEAD(nt_game_notifier);
+static void nt_game_changed(int on);
+
+/* set to 1 (nothing_touch.bump_default=1) to force game mode at boot */
+static bool bump_default;
+module_param(bump_default, bool, 0644);
+MODULE_PARM_DESC(bump_default, "Enable game mode + active mode when a touch driver registers");
+
+static int nt_get_mode(struct nothing_touch_interface *td, int mode)
+{
+	if (!td || !td->get_mode_value)
+		return -ENODEV;
+	return td->get_mode_value(mode, NT_GET_CUR_VALUE);
+}
+
+/* every mode write goes through here so game mode changes are announced */
+static int nt_set_mode(struct nothing_touch_interface *td, int mode, int value)
+{
+	int ret;
+
+	if (!td || !td->set_mode_value)
+		return -ENODEV;
+	ret = td->set_mode_value(mode, value);
+	if (ret >= 0 && mode == NT_Game_Mode)
+		nt_game_changed(!!value);
+	return ret;
+}
 
 static int nothing_touch_dev_open(struct inode *inode, struct file *file)
 {
@@ -51,8 +78,7 @@ static long nothing_touch_dev_ioctl(struct file *file, unsigned int cmd,
 
 	switch (user_cmd) {
 	case NT_SET_CUR_VALUE:
-		if (touch_data->set_mode_value)
-			buf[0] = touch_data->set_mode_value(buf[1], buf[2]);
+		buf[0] = nt_set_mode(touch_data, buf[1], buf[2]);
 		break;
 	case NT_GET_CUR_VALUE:
 	case NT_GET_DEF_VALUE:
@@ -131,6 +157,28 @@ struct class *get_nothing_touch_class(void)
 }
 EXPORT_SYMBOL_GPL(get_nothing_touch_class);
 
+/*
+ * Game mode change announcement, usable without any HAL: in-kernel notifier,
+ * sysfs_notify() on game_mode (poll()-able) and a KOBJ_CHANGE uevent with
+ * NT_GAME_MODE=0/1. Only fires on an actual transition.
+ */
+static void nt_game_changed(int on)
+{
+	static int last = -1;
+	char *envp[] = { on ? "NT_GAME_MODE=1" : "NT_GAME_MODE=0", NULL };
+
+	if (last == on)
+		return;
+	last = on;
+
+	blocking_notifier_call_chain(&nt_game_notifier, on, NULL);
+	if (nothing_touch_dev.dev) {
+		sysfs_notify(&nothing_touch_dev.dev->kobj, NULL, "game_mode");
+		kobject_uevent_env(&nothing_touch_dev.dev->kobj, KOBJ_CHANGE,
+				   envp);
+	}
+}
+
 int nothing_touch_register_interface(int touch_id,
 					 struct nothing_touch_interface *data)
 {
@@ -170,11 +218,66 @@ int nothing_touch_register_interface(int touch_id,
 		touch_data->panel_display_read = data->panel_display_read;
 	if (data->touch_vendor_read)
 		touch_data->touch_vendor_read = data->touch_vendor_read;
+
+	if (bump_default && touch_data->set_mode_value) {
+		touch_pdata->bump_sample_rate = true;
+		touch_pdata->set_update = true;
+		nt_set_mode(touch_data, NT_Game_Mode, 1);
+		nt_set_mode(touch_data, NT_Active_Mode, 1);
+	}
 	mutex_unlock(&nothing_touch_dev.mutex);
 
 	return 0;
 }
 EXPORT_SYMBOL_GPL(nothing_touch_register_interface);
+
+void nothing_touch_unregister_interface(int touch_id)
+{
+	if (!touch_pdata || touch_id < 0 || touch_id >= NT_MAX_TOUCH_ID ||
+	    !touch_pdata->touch_data[touch_id])
+		return;
+
+	mutex_lock(&nothing_touch_dev.mutex);
+	memset(touch_pdata->touch_data[touch_id], 0,
+	       sizeof(struct nothing_touch_interface));
+	mutex_unlock(&nothing_touch_dev.mutex);
+}
+EXPORT_SYMBOL_GPL(nothing_touch_unregister_interface);
+
+int nothing_touch_register_notifier(struct notifier_block *nb)
+{
+	return blocking_notifier_chain_register(&nt_game_notifier, nb);
+}
+EXPORT_SYMBOL_GPL(nothing_touch_register_notifier);
+
+int nothing_touch_unregister_notifier(struct notifier_block *nb)
+{
+	return blocking_notifier_chain_unregister(&nt_game_notifier, nb);
+}
+EXPORT_SYMBOL_GPL(nothing_touch_unregister_notifier);
+
+int nothing_touch_set_game_mode(int touch_id, bool enable)
+{
+	int ret;
+
+	if (!touch_pdata || touch_id < 0 || touch_id >= NT_MAX_TOUCH_ID)
+		return -ENODEV;
+
+	mutex_lock(&nothing_touch_dev.mutex);
+	ret = nt_set_mode(touch_pdata->touch_data[touch_id], NT_Game_Mode,
+			  enable);
+	mutex_unlock(&nothing_touch_dev.mutex);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(nothing_touch_set_game_mode);
+
+int nothing_touch_get_game_mode(int touch_id)
+{
+	if (!touch_pdata || touch_id < 0 || touch_id >= NT_MAX_TOUCH_ID)
+		return -ENODEV;
+	return nt_get_mode(touch_pdata->touch_data[touch_id], NT_Game_Mode);
+}
+EXPORT_SYMBOL_GPL(nothing_touch_get_game_mode);
 
 int update_palm_sensor_value(int value)
 {
@@ -273,7 +376,7 @@ static ssize_t touch_mode_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t count)
 {
 	unsigned int mode;
-	int value;
+	int value, ret;
 	struct nothing_touch_pdata *pdata = dev_get_drvdata(dev);
 
 	if (sscanf(buf, "%u %d", &mode, &value) != 2)
@@ -282,10 +385,11 @@ static ssize_t touch_mode_store(struct device *dev,
 	if (mode >= NT_Mode_NUM)
 		return -EINVAL;
 
-	if (pdata->touch_data[0]->set_mode_value)
-		pdata->touch_data[0]->set_mode_value(mode, value);
+	mutex_lock(&nothing_touch_dev.mutex);
+	ret = nt_set_mode(pdata->touch_data[0], mode, value);
+	mutex_unlock(&nothing_touch_dev.mutex);
 
-	return count;
+	return ret < 0 ? ret : count;
 }
 
 static ssize_t touch_mode_show(struct device *dev,
@@ -304,6 +408,107 @@ static ssize_t touch_mode_show(struct device *dev,
 	return len;
 }
 
+/* game_mode: "0"/"1", mirrors Touch_Game_Mode for gaming managers */
+static ssize_t game_mode_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct nothing_touch_pdata *pdata = dev_get_drvdata(dev);
+	int val = nt_get_mode(pdata->touch_data[0], NT_Game_Mode);
+
+	if (val < 0)
+		return val;
+	return snprintf(buf, PAGE_SIZE, "%d\n", val);
+}
+
+static ssize_t game_mode_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	bool on;
+	int ret;
+	struct nothing_touch_pdata *pdata = dev_get_drvdata(dev);
+
+	if (kstrtobool(buf, &on))
+		return -EINVAL;
+
+	mutex_lock(&nothing_touch_dev.mutex);
+	ret = nt_set_mode(pdata->touch_data[0], NT_Game_Mode, on);
+	mutex_unlock(&nothing_touch_dev.mutex);
+
+	return ret < 0 ? ret : count;
+}
+
+static ssize_t set_update_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct nothing_touch_pdata *pdata = dev_get_drvdata(dev);
+
+	return snprintf(buf, PAGE_SIZE, "%d\n", pdata->set_update);
+}
+
+static ssize_t set_update_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	bool on;
+	struct nothing_touch_pdata *pdata = dev_get_drvdata(dev);
+
+	if (kstrtobool(buf, &on))
+		return -EINVAL;
+	pdata->set_update = on;
+	return count;
+}
+
+static ssize_t bump_sample_rate_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct nothing_touch_pdata *pdata = dev_get_drvdata(dev);
+
+	return snprintf(buf, PAGE_SIZE, "%d\n", pdata->bump_sample_rate);
+}
+
+/*
+ * Lineage-style "bump sample rate": 1 = game mode + active mode on with the
+ * current sensitivity/tolerance/edge values re-applied, 0 = reset game mode.
+ */
+static ssize_t bump_sample_rate_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	bool on;
+	struct nothing_touch_pdata *pdata = dev_get_drvdata(dev);
+	struct nothing_touch_interface *td = pdata->touch_data[0];
+
+	if (kstrtobool(buf, &on))
+		return -EINVAL;
+
+	mutex_lock(&nothing_touch_dev.mutex);
+	if (!td || !td->set_mode_value) {
+		mutex_unlock(&nothing_touch_dev.mutex);
+		return -ENODEV;
+	}
+
+	pdata->bump_sample_rate = on;
+	pdata->set_update = on;
+	if (on) {
+		int sens = nt_get_mode(td, NT_UP_THRESHOLD);
+		int tol = nt_get_mode(td, NT_Tolerance);
+		int edge = nt_get_mode(td, NT_Edge_Filter);
+
+		nt_set_mode(td, NT_Game_Mode, 1);
+		nt_set_mode(td, NT_Active_Mode, 1);
+		if (sens >= 0)
+			nt_set_mode(td, NT_UP_THRESHOLD, sens);
+		if (tol >= 0)
+			nt_set_mode(td, NT_Tolerance, tol);
+		if (edge >= 0)
+			nt_set_mode(td, NT_Edge_Filter, edge);
+	} else if (td->reset_mode) {
+		td->reset_mode(NT_Game_Mode);
+		nt_game_changed(0);
+	}
+	mutex_unlock(&nothing_touch_dev.mutex);
+
+	return count;
+}
+
 NT_SHOW_ATTR(panel_vendor, panel_vendor_read, "%c")
 NT_SHOW_ATTR(panel_color, panel_color_read, "%c")
 NT_SHOW_ATTR(panel_display, panel_display_read, "%c")
@@ -315,6 +520,12 @@ static DEVICE_ATTR(prox_sensor, (S_IRUGO | S_IWUSR | S_IWGRP),
 		   prox_sensor_show, prox_sensor_store);
 static DEVICE_ATTR(touch_mode, (S_IRUGO | S_IWUSR | S_IWGRP),
 		   touch_mode_show, touch_mode_store);
+static DEVICE_ATTR(game_mode, (S_IRUGO | S_IWUSR | S_IWGRP),
+		   game_mode_show, game_mode_store);
+static DEVICE_ATTR(set_update, (S_IRUGO | S_IWUSR | S_IWGRP),
+		   set_update_show, set_update_store);
+static DEVICE_ATTR(bump_sample_rate, (S_IRUGO | S_IWUSR | S_IWGRP),
+		   bump_sample_rate_show, bump_sample_rate_store);
 static DEVICE_ATTR(panel_vendor, S_IRUGO, panel_vendor_show, NULL);
 static DEVICE_ATTR(panel_color, S_IRUGO, panel_color_show, NULL);
 static DEVICE_ATTR(panel_display, S_IRUGO, panel_display_show, NULL);
@@ -324,6 +535,9 @@ static struct attribute *ntouch_attr_group[] = {
 	&dev_attr_palm_sensor.attr,
 	&dev_attr_prox_sensor.attr,
 	&dev_attr_touch_mode.attr,
+	&dev_attr_game_mode.attr,
+	&dev_attr_set_update.attr,
+	&dev_attr_bump_sample_rate.attr,
 	&dev_attr_panel_vendor.attr,
 	&dev_attr_panel_color.attr,
 	&dev_attr_panel_display.attr,

@@ -1800,7 +1800,10 @@ static int goodix_ts_suspend(struct goodix_ts_core *core_data)
 		ts_info(dev, "enter gesture mode[0x%x]", core_data->gesture_type);
 		hw_ops->gesture(core_data, core_data->gesture_type);
 		hw_ops->irq_enable(core_data, true);
-		enable_irq_wake(core_data->irq);
+		if (!core_data->irq_wake_on) {
+			enable_irq_wake(core_data->irq);
+			core_data->irq_wake_on = true;
+		}
 	} else {
 		/* enter sleep mode or power off */
 		if (core_data->board_data->sleep_enable) {
@@ -1830,8 +1833,9 @@ static int goodix_ts_resume(struct goodix_ts_core *core_data)
 	ts_info(dev, "Resume start");
 	atomic_set(&core_data->suspended, 0);
 
-	if (core_data->gesture_type) {
+	if (core_data->irq_wake_on) {
 		disable_irq_wake(core_data->irq);
+		core_data->irq_wake_on = false;
 		hw_ops->resume(core_data);
 	} else {
 		/* reset device or power on*/
@@ -1858,8 +1862,11 @@ static int goodix_ts_resume(struct goodix_ts_core *core_data)
 #endif
 
 	/* enable irq */
-	if (!core_data->gesture_type)
+	if (!core_data->irq_wake_on)
 		hw_ops->irq_enable(core_data, true);
+
+	/* pick up charger changes that arrived while suspended */
+	queue_work(core_data->event_wq, &core_data->power_supply_work);
 	/* open esd */
 	goodix_ts_esd_on(core_data);
 	// ts_info(dev, "Resume end");
@@ -2115,6 +2122,11 @@ int goodix_ts_stage2_init(struct goodix_ts_core *cd)
 
 	/* gesture init */
 	gesture_module_init(cd);
+#ifdef GOODIX_NT_TOUCHFEATURE
+	/* apply anything userspace/boot defaults set before stage2 */
+	if (cd->game_wq)
+		queue_work(cd->game_wq, &cd->game_work);
+#endif
 
 	/* inspect init */
 	inspect_module_init(cd);
@@ -2243,32 +2255,44 @@ static int goodix_start_later_init(struct goodix_ts_core *cd)
 }
 
 /*
- * bit 0: double tap / AOD
- *
- * Mirror the Nothing double-tap / AOD switches into the v1.4.17 gesture_type
- * mask: the suspend/resume path keys off gesture_type, while brl_gesture()
- * reads double_wakeup/aod_status for the firmware command.
+ * double_wakeup / aod_status are the only gesture switches: they are folded
+ * into gesture_type (used by suspend/resume and brl_gesture()) here. When the
+ * screen is already off the firmware is re-armed with the new mask.
  */
+void goodix_gesture_sync(struct goodix_ts_core *cd)
+{
+	u32 type = cd->gesture_type & ~(GESTURE_DOUBLE_TAP | GESTURE_SINGLE_TAP);
+
+	if (cd->double_wakeup)
+		type |= GESTURE_DOUBLE_TAP;
+	if (cd->aod_status)
+		type |= GESTURE_SINGLE_TAP;
+	cd->gesture_type = type;
+
+	if (type)
+		cd->gesture_enabled |= (1 << 0);
+	else
+		cd->gesture_enabled &= ~(1 << 0);
+
+	if (cd->irq_wake_on && atomic_read(&cd->suspended) && type)
+		cd->hw_ops->gesture(cd, type);
+}
+
 static void goodix_set_gesture_work(struct work_struct *work)
 {
 	struct goodix_ts_core *core_data =
 		container_of(work, struct goodix_ts_core, gesture_work);
 
-	if (core_data->double_wakeup)
-		core_data->gesture_type |= GESTURE_DOUBLE_TAP;
-	else
-		core_data->gesture_type &= ~GESTURE_DOUBLE_TAP;
-
-	if (core_data->aod_status)
-		core_data->gesture_type |= GESTURE_SINGLE_TAP;
-	else
-		core_data->gesture_type &= ~GESTURE_SINGLE_TAP;
-
-	if (core_data->gesture_type)
-		core_data->gesture_enabled |= (1 << 0);
-	else
-		core_data->gesture_enabled &= ~(1 << 0);
+	goodix_gesture_sync(core_data);
 }
+
+static int double_tap_default;
+module_param(double_tap_default, int, 0644);
+MODULE_PARM_DESC(double_tap_default, "Double tap to wake at boot (or DT goodix,double-tap-default)");
+
+static int aod_default;
+module_param(aod_default, int, 0644);
+MODULE_PARM_DESC(aod_default, "Single tap (AOD) wake at boot (or DT goodix,aod-default)");
 
 #ifdef GOODIX_NT_TOUCHFEATURE
 static struct nothing_touch_interface nt_intf;
@@ -2346,28 +2370,20 @@ static void goodix_set_game_work(struct work_struct *work)
 
 static int goodix_set_cur_value(int nt_mode, int nt_value)
 {
+	struct goodix_ts_core *cd = goodix_core_data;
+	bool ready;
+
 	ts_info(NULL, "mode:%d, value:%d", nt_mode, nt_value);
-	if (!goodix_core_data || goodix_core_data->init_stage != CORE_INIT_STAGE2) {
-		ts_err(NULL, "initialization not completed!");
-		return 0;
-	}
+	if (!cd)
+		return -ENODEV;
 
 	if (nt_mode < 0 || nt_mode >= NT_Mode_NUM) {
 		ts_err(NULL, "nt mode is error:%d", nt_mode);
 		return -EINVAL;
 	}
 
-	if (nt_mode == NT_Doubletap_Mode && nt_value >= 0) {
-		goodix_core_data->double_wakeup = nt_value;
-		queue_work(goodix_core_data->gesture_wq, &goodix_core_data->gesture_work);
-		return 0;
-	}
-
-	if (nt_mode == NT_Aod_Enable && nt_value >= 0) {
-		goodix_core_data->aod_status = nt_value;
-		queue_work(goodix_core_data->gesture_wq, &goodix_core_data->gesture_work);
-		return 0;
-	}
+	/* values written before stage2 are stored and applied once it is up */
+	ready = cd->init_stage == CORE_INIT_STAGE2;
 
 	if (nt_value > nt_intf.touch_mode[nt_mode][NT_GET_MAX_VALUE])
 		nt_value = nt_intf.touch_mode[nt_mode][NT_GET_MAX_VALUE];
@@ -2376,8 +2392,29 @@ static int goodix_set_cur_value(int nt_mode, int nt_value)
 
 	nt_intf.touch_mode[nt_mode][NT_SET_CUR_VALUE] = nt_value;
 	nt_intf.touch_mode[nt_mode][NT_GET_CUR_VALUE] = nt_value;
-	if (nt_mode <= NT_Panel_Orientation)
-		queue_work(goodix_core_data->game_wq, &goodix_core_data->game_work);
+
+	switch (nt_mode) {
+	case NT_Doubletap_Mode:
+		cd->double_wakeup = nt_value;
+		if (ready)
+			queue_work(cd->gesture_wq, &cd->gesture_work);
+		return 0;
+	case NT_Aod_Enable:
+		cd->aod_status = nt_value;
+		if (ready)
+			queue_work(cd->gesture_wq, &cd->gesture_work);
+		return 0;
+	case NT_Report_Rate:
+		cd->report_rate = nt_value ? 480 : 240;
+		if (ready && cd->work_status != TP_SLEEP)
+			cd->hw_ops->switch_report_rate(cd, nt_value);
+		return 0;
+	default:
+		break;
+	}
+
+	if (ready && nt_mode <= NT_Panel_Orientation && cd->game_wq)
+		queue_work(cd->game_wq, &cd->game_work);
 
 	return 0;
 }
@@ -2417,7 +2454,8 @@ static int goodix_reset_mode(int mode)
 			nt_intf.touch_mode[mode][NT_GET_DEF_VALUE];
 		nt_intf.touch_mode[mode][NT_GET_CUR_VALUE] =
 			nt_intf.touch_mode[mode][NT_GET_DEF_VALUE];
-		queue_work(goodix_core_data->game_wq, &goodix_core_data->game_work);
+		if (goodix_core_data->game_wq)
+			queue_work(goodix_core_data->game_wq, &goodix_core_data->game_work);
 	} else if (mode == 0) {
 		for (i = 0; i <= NT_Panel_Orientation; i++) {
 			/* panel orientation is owned by the display side, keep it */
@@ -2454,6 +2492,9 @@ static void goodix_init_touchmode_data(void)
 	goodix_nt_set_range(NT_Tap_Stability,      4, 0, 0, 0);
 	goodix_nt_set_range(NT_Edge_Filter,        3, 0, 2, 2);
 	goodix_nt_set_range(NT_Panel_Orientation,  3, 0, 0, 0);
+	goodix_nt_set_range(NT_Report_Rate,        1, 0, 0, 0);
+	goodix_nt_set_range(NT_Aod_Enable,         1, 0, 0, 0);
+	goodix_nt_set_range(NT_Doubletap_Mode,     1, 0, 0, 0);
 }
 
 static u8 goodix_panel_vendor_read(void)
@@ -2588,6 +2629,10 @@ static int goodix_ts_probe(struct platform_device *pdev)
 	core_data->tp_pm_suspend = false;
 	core_data->charger_status = -1;
 	core_data->report_rate = 240;
+	core_data->double_wakeup = double_tap_default ||
+		of_property_read_bool(bus_interface->dev->of_node, "goodix,double-tap-default");
+	core_data->aod_status = aod_default ||
+		of_property_read_bool(bus_interface->dev->of_node, "goodix,aod-default");
 
 	if (core_data->goodix_tp_class == NULL) {
 #ifdef GOODIX_NT_TOUCHFEATURE
@@ -2615,6 +2660,10 @@ static int goodix_ts_probe(struct platform_device *pdev)
 	INIT_WORK(&core_data->game_work, goodix_set_game_work);
 	memset(&nt_intf, 0x00, sizeof(struct nothing_touch_interface));
 	goodix_init_touchmode_data();
+	nt_intf.touch_mode[NT_Doubletap_Mode][NT_SET_CUR_VALUE] = core_data->double_wakeup;
+	nt_intf.touch_mode[NT_Doubletap_Mode][NT_GET_CUR_VALUE] = core_data->double_wakeup;
+	nt_intf.touch_mode[NT_Aod_Enable][NT_SET_CUR_VALUE] = core_data->aod_status;
+	nt_intf.touch_mode[NT_Aod_Enable][NT_GET_CUR_VALUE] = core_data->aod_status;
 	nt_intf.set_mode_value = goodix_set_cur_value;
 	nt_intf.get_mode_value = goodix_get_mode_value;
 	nt_intf.reset_mode = goodix_reset_mode;
@@ -2625,7 +2674,9 @@ static int goodix_ts_probe(struct platform_device *pdev)
 	nt_intf.touch_vendor_read = goodix_touch_vendor_read;
 	nt_intf.palm_sensor_write = goodix_palm_sensor_write;
 
-	nothing_touch_register_interface(0, &nt_intf);
+	ret = nothing_touch_register_interface(0, &nt_intf);
+	if (ret)
+		ts_err(NULL, "nothing_touch register failed:%d", ret);
 #endif
 
 	/* Try start a thread to get config-bin info */
@@ -2660,12 +2711,25 @@ static int goodix_ts_remove(struct platform_device *pdev)
 	struct goodix_ts_esd *ts_esd = &core_data->ts_esd;
 
 	ts_info(dev, "platform device[%d] remove", pdev->id);
+#ifdef GOODIX_NT_TOUCHFEATURE
+	nothing_touch_unregister_interface(0);
+	if (core_data->game_wq) {
+		cancel_work_sync(&core_data->game_work);
+		destroy_workqueue(core_data->game_wq);
+		core_data->game_wq = NULL;
+	}
+#endif
 #if (GOODIX_ENABLE_DUMP_DEV)
 	goodix_dump_dev_exit();
 #endif
 
 	if (core_data->init_stage >= CORE_INIT_STAGE2) {
 		hw_ops->irq_enable(core_data, false);
+		power_supply_unreg_notifier(&core_data->charger_notifier);
+		cancel_work_sync(&core_data->power_supply_work);
+		cancel_work_sync(&core_data->gesture_work);
+		cancel_work_sync(&core_data->suspend_work);
+		cancel_work_sync(&core_data->resume_work);
 		inspect_module_exit(core_data);
 		gesture_module_exit(core_data);
 
@@ -2684,6 +2748,11 @@ static int goodix_ts_remove(struct platform_device *pdev)
 #endif
 
 		goodix_fw_update_uninit(core_data);
+
+		destroy_workqueue(core_data->gesture_wq);
+		destroy_workqueue(core_data->event_wq);
+		core_data->gesture_wq = NULL;
+		core_data->event_wq = NULL;
 	}
 
 	goodix_core_data = NULL;

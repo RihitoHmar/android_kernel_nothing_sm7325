@@ -51,6 +51,7 @@
 #define FTS_SUSPEND_LEVEL 1     /* Early-suspend level */
 #endif
 #include "focaltech_core.h"
+#include "focaltech_nt.h"
 
 /*****************************************************************************
 * Private constant and macro definitions using #define
@@ -156,6 +157,8 @@ void fts_tp_state_recovery(struct fts_ts_data *ts_data)
     fts_ex_mode_recovery(ts_data);
     /* recover TP gesture state 0xD0 */
     fts_gesture_recovery(ts_data);
+    /* recover nothing_touch game mode / palm state */
+    fts_nt_recovery(ts_data);
     FTS_FUNC_EXIT();
 }
 
@@ -687,6 +690,8 @@ static int fts_read_touchdata(struct fts_ts_data *ts_data, u8 *buf)
 
     ts_data->touch_addr = 0x01;
     ret = fts_read(&ts_data->touch_addr, 1, buf, ts_data->touch_size);
+
+    fts_nt_palm_poll(ts_data);
 
     if (((0xEF == buf[1]) && (0xEF == buf[2]) && (0xEF == buf[3]))
         || ((ret < 0) && (0xEF == buf[0]))) {
@@ -1915,6 +1920,11 @@ static int fts_ts_probe_entry(struct fts_ts_data *ts_data)
     register_early_suspend(&ts_data->early_suspend);
 #endif
 
+    /* non-fatal: touch works without the nothing_touch framework */
+    ret = fts_nt_init(ts_data);
+    if (ret)
+        FTS_ERROR("nothing_touch init fail:%d", ret);
+
     FTS_FUNC_EXIT();
     return 0;
 
@@ -1951,6 +1961,7 @@ static int fts_ts_remove_entry(struct fts_ts_data *ts_data)
     FTS_FUNC_ENTER();
 
     cancel_work_sync(&fts_data->resume_work);
+    fts_nt_exit(ts_data);
     fts_point_report_check_exit(ts_data);
     fts_release_apk_debug_channel(ts_data);
     fts_remove_sysfs(ts_data);
@@ -2028,6 +2039,7 @@ static int fts_ts_suspend(struct device *dev)
         return 0;
     }
 
+    fts_nt_suspend(ts_data);
     fts_esdcheck_suspend(ts_data);
 
     if (ts_data->gesture_support) {
@@ -2085,6 +2097,7 @@ static int fts_ts_resume(struct device *dev)
 
     fts_wait_tp_to_valid();
     fts_ex_mode_recovery(ts_data);
+    fts_nt_recovery(ts_data);
 
     fts_esdcheck_resume(ts_data);
 

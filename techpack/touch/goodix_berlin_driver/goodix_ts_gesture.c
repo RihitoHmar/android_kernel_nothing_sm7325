@@ -60,10 +60,12 @@ static ssize_t double_type_store(struct kobject *kobj,
 
 	if (buf[0] == '1' || buf[0] == 1) {
 		ts_info(dev, "enable double tap");
-		cd->gesture_type |= GESTURE_DOUBLE_TAP;
+		cd->double_wakeup = 1;
+		goodix_gesture_sync(cd);
 	} else if (buf[0] == '0' || buf[0] == 0) {
 		ts_info(dev, "disable double tap");
-		cd->gesture_type &= ~GESTURE_DOUBLE_TAP;
+		cd->double_wakeup = 0;
+		goodix_gesture_sync(cd);
 	} else
 		ts_err(dev, "invalid cmd[%d]", buf[0]);
 
@@ -91,10 +93,12 @@ static ssize_t single_type_store(struct kobject *kobj,
 
 	if (buf[0] == '1' || buf[0] == 1) {
 		ts_info(dev, "enable single tap");
-		cd->gesture_type |= GESTURE_SINGLE_TAP;
+		cd->aod_status = 1;
+		goodix_gesture_sync(cd);
 	} else if (buf[0] == '0' || buf[0] == 0) {
 		ts_info(dev, "disable single tap");
-		cd->gesture_type &= ~GESTURE_SINGLE_TAP;
+		cd->aod_status = 0;
+		goodix_gesture_sync(cd);
 	} else
 		ts_err(dev, "invalid cmd[%d]", buf[0]);
 
@@ -324,7 +328,7 @@ int gesture_module_init(struct goodix_ts_core *cd)
 		goto err_out;
 	}
 
-	cd->gesture_type = GESTURE_SINGLE_TAP | GESTURE_DOUBLE_TAP;
+	goodix_gesture_sync(cd);
 
 	ts_info(dev, "gesture module init success");
 	return 0;

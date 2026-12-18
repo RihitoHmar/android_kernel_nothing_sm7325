@@ -292,11 +292,11 @@ int brl_gesture(struct goodix_ts_core *cd, int gesture_type)
 		cmd.cmd = GOODIX_GESTURE_CMD;
 	cmd.len = 5;
 	/* double tap / AOD switches come from the Nothing touch feature interface */
-	if (cd->double_wakeup || (gesture_type & GESTURE_DOUBLE_TAP))
+	if (gesture_type & GESTURE_DOUBLE_TAP)
 		cmd.data[0] = 0x00;
 	else
 		cmd.data[0] = 0x80;
-	if (cd->aod_status || (gesture_type & GESTURE_SINGLE_TAP))
+	if (gesture_type & GESTURE_SINGLE_TAP)
 		cmd.data[1] = 0x00;
 	else
 		cmd.data[1] = 0x10;

@@ -842,9 +842,12 @@ struct goodix_ts_core {
 	int palm_status;
 	int report_rate;
 	bool tp_pm_suspend;
+	bool irq_wake_on;
 
 	struct completion pm_resume_completion;
 };
+
+void goodix_gesture_sync(struct goodix_ts_core *cd);
 
 /* log macro */
 extern bool debug_log_flag;
